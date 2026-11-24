@@ -9,6 +9,7 @@ from tensordict import TensorDict
 
 from rsl_rl.env import VecEnv
 from isaaclab.envs import ManagerBasedRLEnv
+from isaaclab_quadlocofault import CustomManagerBasedRLEnv
 
 
 class CustomRslRlVecEnvWrapper(VecEnv):
@@ -34,7 +35,7 @@ class CustomRslRlVecEnvWrapper(VecEnv):
         """Initializes the wrapper.
         """
         # check that input is valid
-        if not isinstance(env.unwrapped, ManagerBasedRLEnv):
+        if not isinstance(env.unwrapped, (ManagerBasedRLEnv, CustomManagerBasedRLEnv)):
             raise ValueError(
                 "The environment must be inherited from ManagerBasedRLEnv. Environment type:"
                 f" {type(env)}"

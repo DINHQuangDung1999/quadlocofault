@@ -21,7 +21,10 @@ from rsl_rl.utils import resolve_callable, resolve_obs_groups, resolve_optimizer
 from storage import RolloutStorage
 
 from rsl_rl.algorithms import PPO 
-from models import FTNetActor, DreamFLEXActor, PINNActor, GCNActor, EquivGCNActor
+from models import FTNetActor, DreamFLEXActor, EquivGCNActor, StagedFaultGraphActor, StagedFaultGraphPooledActor, StagedFaultGraphSidePooledActor, StagedFaultGraphNoFaultActor, NoFaultSixGCNActor, StagedFaultGraphTCNActor, StagedFaultGraphPreGraphTCNActor, StagedFaultGraphPairedFaultActor, EGALTinyTCNActor, EGALFlattenedTCNActor, EGALFlattenedTCNMLPFaultActor, EGALDeepFaultActor, EGALDeepFaultIndependentJointActor, EGALDeepFaultSidePooledActor, EGALFaultLatent16Actor, EGALDeepFaultLatent16Actor
+from models import EGALDeepFaultNoSymmetryActor
+from models import EGALJointFaultStrengthActor, EGALDeepFaultFlatGCNActor
+from models.equiv_gcn_actor import GCNTemporalEncoder
 
 def get_grad_norm(parameters, norm_type=2):
     parameters = [p for p in parameters if p.grad is not None]
@@ -867,6 +870,7 @@ class PPOPINN(PPO):
         """Construct the PPO algorithm."""
         # Resolve class callables
         # breakpoint()
+        from archive.offline.models.pinn_actor import PINNActor
         alg_classes = {
             "PPOFTNet": PPOFTNet,
             "PPODreamFLEX": PPODreamFLEX,
@@ -1229,14 +1233,14 @@ class PPOPINN(PPO):
 
 class PPOGCN(PPO):
 
-    actor: GCNActor
+    actor: EquivGCNActor
     """The actor model."""
 
     critic: MLPModel
     """The critic model."""
 
     def __init__(self, 
-                 actor: GCNActor,        
+                 actor: EquivGCNActor,
                  critic: MLPModel,
                  storage: RolloutStorage, 
                  *args, 
@@ -1278,17 +1282,36 @@ class PPOGCN(PPO):
             "PPOPINN": PPOPINN,
             "PPOGCN": PPOGCN,
             "PPOEquivGCN": PPOEquivGCN,
+            "PPOEquivGCNMotorDeficit": PPOEquivGCNMotorDeficit,
+            "PPOEquivGCNJointFaultStrength": PPOEquivGCNJointFaultStrength,
         }
         network_classes = {
             "FTNetActor": FTNetActor,
             "DreamFLEXActor": DreamFLEXActor,
-            "PINNActor": PINNActor,
-            "GCNActor": GCNActor,
             "EquivGCNActor": EquivGCNActor,
+            "StagedFaultGraphActor": StagedFaultGraphActor,
+            "EGALDeepFaultNoSymmetryActor": EGALDeepFaultNoSymmetryActor,
+            "StagedFaultGraphPooledActor": StagedFaultGraphPooledActor,
+            "StagedFaultGraphSidePooledActor": StagedFaultGraphSidePooledActor,
+            "StagedFaultGraphNoFaultActor": StagedFaultGraphNoFaultActor,
+            "NoFaultSixGCNActor": NoFaultSixGCNActor,
+            "StagedFaultGraphTCNActor": StagedFaultGraphTCNActor,
+            "StagedFaultGraphPreGraphTCNActor": StagedFaultGraphPreGraphTCNActor,
+            "StagedFaultGraphPairedFaultActor": StagedFaultGraphPairedFaultActor,
+            "EGALTinyTCNActor": EGALTinyTCNActor,
+            "EGALFlattenedTCNActor": EGALFlattenedTCNActor,
+            "EGALFlattenedTCNMLPFaultActor": EGALFlattenedTCNMLPFaultActor,
+            "EGALDeepFaultActor": EGALDeepFaultActor,
+            "EGALDeepFaultIndependentJointActor": EGALDeepFaultIndependentJointActor,
+            "EGALDeepFaultSidePooledActor": EGALDeepFaultSidePooledActor,
+            "EGALJointFaultStrengthActor": EGALJointFaultStrengthActor,
+            "EGALDeepFaultFlatGCNActor": EGALDeepFaultFlatGCNActor,
+            "EGALFaultLatent16Actor": EGALFaultLatent16Actor,
+            "EGALDeepFaultLatent16Actor": EGALDeepFaultLatent16Actor,
             "MLPModel": MLPModel
         }
         alg_class: type[PPOFTNet] = alg_classes[cfg["algorithm"].pop("class_name")]  # type: ignore
-        actor_class: type[PINNActor] = network_classes[cfg["actor"].pop("class_name")]  # type: ignore
+        actor_class: type[EquivGCNActor] = network_classes[cfg["actor"].pop("class_name")]  # type: ignore
         critic_class: type[MLPModel] = network_classes[cfg["critic"].pop("class_name")]  # type: ignore
 
         # Resolve observation groups
@@ -1306,24 +1329,24 @@ class PPOGCN(PPO):
         # GCNTemporalEncoder relies on a fixed correspondence between history
         # slices, graph nodes, actions, and fault targets. Fail early instead
         # of silently attaching a physical joint to the wrong node.
-        expected_joint_order = tuple(GCNActor.expected_joint_order)
+        expected_joint_order = tuple(GCNTemporalEncoder.ISAAC_JOINT_ORDER)
         base_env = env.unwrapped
         asset_joint_order = tuple(base_env.scene["robot"].joint_names)
         if asset_joint_order != expected_joint_order:
             raise ValueError(
-                "GCNActor joint order mismatch: expected "
+                "GCN joint order mismatch: expected "
                 f"{expected_joint_order}, got {asset_joint_order}."
             )
         action_term = base_env.action_manager.get_term("joint_pos")
         action_joint_order = tuple(action_term._joint_names)
         if action_joint_order != expected_joint_order:
             raise ValueError(
-                "GCNActor action order mismatch: expected "
+                "GCN action order mismatch: expected "
                 f"{expected_joint_order}, got {action_joint_order}."
             )
 
         # Initialize the policy
-        actor: GCNActor = actor_class(obs, env.num_actions, **cfg["actor"]).to(device)
+        actor: EquivGCNActor = actor_class(obs, env.num_actions, **cfg["actor"]).to(device)
         print(f"Actor Model: {actor}")
         if cfg["algorithm"].pop("share_cnn_encoders", None):  # Share CNN encoders between actor and critic
             cfg["critic"]["cnns"] = actor.cnns  # type: ignore
@@ -1499,8 +1522,9 @@ class PPOGCN(PPO):
                     for param_group in self.optimizer.param_groups:
                         param_group["lr"] = self.learning_rate
             fault_target = batch.observations['critic'][:, -12:]
+            motor_strength_target = batch.observations['critic'][:, -24:-12]
             fault_auxiliary_loss, fault_loss = self._compute_fault_auxiliary_loss(
-                extras, fault_target
+                extras, fault_target, motor_strength_target
             )
             loss += fault_auxiliary_loss
 
@@ -1677,6 +1701,7 @@ class PPOEquivGCN(PPOGCN):
         self,
         extras: tuple,
         fault_target: torch.Tensor,
+        motor_strength_target: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Apply sigmoid focal classification loss and FiLM regularization."""
         _, fault_logits, film = extras
@@ -1725,3 +1750,105 @@ class PPOEquivGCN(PPOGCN):
 
         auxiliary_loss = fault_loss + 0.1 * healthy_film_loss + 1.0e-4 * film_reg_loss
         return auxiliary_loss, fault_loss
+
+
+class PPOEquivGCNMotorDeficit(PPOEquivGCN):
+    """Supervise the unchanged EGAL scalar head on continuous motor deficit."""
+
+    _severity_bins = (("severe", 0.0, 0.1), ("moderate", 0.1, 0.3),
+                      ("middle", 0.3, 0.7), ("mild", 0.7, 1.0))
+
+    def __init__(self, *args, fault_regression_coef: float = 0.1, **kwargs):
+        self.fault_regression_coef = float(fault_regression_coef)
+        super().__init__(*args, **kwargs)
+
+    def update(self) -> dict[str, float]:
+        self._deficit_stats = torch.zeros(8 + 2 * len(self._severity_bins), device=self.device, dtype=torch.float64)
+        loss_dict = super().update()
+        loss_dict.pop("fault_precision", None)
+        loss_dict.pop("fault_recall", None)
+        if self.is_multi_gpu:
+            torch.distributed.all_reduce(self._deficit_stats, op=torch.distributed.ReduceOp.SUM)
+        stats = self._deficit_stats.tolist()
+        loss_dict["deficit_affected_mae"] = stats[0] / max(stats[1], 1.0)
+        loss_dict["deficit_healthy_mean_prediction"] = stats[2] / max(stats[3], 1.0)
+        loss_dict["deficit_top1_joint_accuracy"] = stats[4] / max(stats[5], 1.0)
+        loss_dict["deficit_pre_fault_mean_prediction"] = stats[6] / max(stats[7], 1.0)
+        for index, (name, _, _) in enumerate(self._severity_bins):
+            offset = 8 + 2 * index
+            loss_dict[f"deficit_{name}_mae"] = stats[offset] / max(stats[offset + 1], 1.0)
+        return loss_dict
+
+    def _compute_fault_auxiliary_loss(
+        self,
+        extras: tuple,
+        fault_target: torch.Tensor,
+        motor_strength_target: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if motor_strength_target is None:
+            raise ValueError("Motor-deficit supervision requires privileged motor strengths.")
+        _, deficit_logits, _ = extras
+        mask = fault_target.bool()
+        strength = motor_strength_target.to(dtype=deficit_logits.dtype)
+        # Healthy motors are randomized around 1.0. Only the selected fault
+        # receives a nonzero target; before onset every target is zero.
+        target = (mask.to(strength.dtype) * (1.0 - strength)).clamp(0.0, 1.0)
+        prediction = torch.sigmoid(deficit_logits)
+        squared_error = (prediction - target).square()
+        affected_loss = squared_error[mask].mean() if mask.any() else squared_error.new_zeros(())
+        healthy_loss = squared_error[~mask].mean() if (~mask).any() else squared_error.new_zeros(())
+        regression_loss = self.fault_regression_coef * (affected_loss + healthy_loss)
+
+        with torch.no_grad():
+            error = (prediction - target).abs()
+            active = mask.any(dim=-1)
+            self._deficit_stats[0] += error[mask].sum().double()
+            self._deficit_stats[1] += mask.sum().double()
+            self._deficit_stats[2] += prediction[~mask].sum().double()
+            self._deficit_stats[3] += (~mask).sum().double()
+            if active.any():
+                correct = prediction[active].argmax(dim=-1) == mask[active].float().argmax(dim=-1)
+                self._deficit_stats[4] += correct.sum().double()
+                self._deficit_stats[5] += active.sum().double()
+            if (~active).any():
+                self._deficit_stats[6] += prediction[~active].sum().double()
+                self._deficit_stats[7] += prediction[~active].numel()
+            for index, (_, low, high) in enumerate(self._severity_bins):
+                selected = mask & (strength >= low) & (strength <= high if high == 1.0 else strength < high)
+                offset = 8 + 2 * index
+                self._deficit_stats[offset] += error[selected].sum().double()
+                self._deficit_stats[offset + 1] += selected.sum().double()
+        return regression_loss, regression_loss
+
+
+class PPOEquivGCNJointFaultStrength(PPOEquivGCN):
+    """Focal fault classification plus masked motor-deficit regression."""
+
+    def __init__(self, *args, fault_regression_coef: float = 0.1, **kwargs):
+        self.fault_regression_coef = float(fault_regression_coef)
+        super().__init__(*args, **kwargs)
+
+    def _compute_fault_auxiliary_loss(
+        self,
+        extras: tuple,
+        fault_target: torch.Tensor,
+        motor_strength_target: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if motor_strength_target is None:
+            raise ValueError("Joint fault/strength supervision requires privileged motor strengths.")
+        setup, joint_logits, film = extras
+        if joint_logits.shape[-1] != 24:
+            raise ValueError("Expected 12 fault logits followed by 12 motor-deficit logits.")
+        fault_logits, deficit_logits = joint_logits.split(12, dim=-1)
+        classification_auxiliary, classification_loss = super()._compute_fault_auxiliary_loss(
+            (setup, fault_logits, film), fault_target, motor_strength_target
+        )
+        mask = fault_target.bool()
+        strength = motor_strength_target.to(dtype=deficit_logits.dtype)
+        target_deficit = (1.0 - strength).clamp(0.0, 1.0)
+        predicted_deficit = torch.sigmoid(deficit_logits)
+        affected_error = (predicted_deficit[mask] - target_deficit[mask]).square()
+        regression_loss = self.fault_regression_coef * (
+            affected_error.mean() if affected_error.numel() else deficit_logits.new_zeros(())
+        )
+        return classification_auxiliary + regression_loss, classification_loss

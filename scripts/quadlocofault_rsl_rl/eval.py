@@ -85,9 +85,8 @@ parser.add_argument(
     "--fault_coefficients",
     nargs="+",
     type=float,
-    choices=FAULT_COEFFICIENTS,
     default=list(FAULT_COEFFICIENTS),
-    help="Fault coefficients evaluated by the parent process (default: 0.0 0.1).",
+    help="Actuator-strength coefficients in [0, 1] (default: 0.0 0.1).",
 )
 parser.add_argument(
     "--terrains",
@@ -204,6 +203,7 @@ parser.add_argument(
 )
 parser.add_argument("--contact_threshold", type=float, default=1.0)
 parser.add_argument("--plot_env_id", type=int, default=0)
+parser.add_argument("--joint_trace", action="store_true", help="Save per-step joint and action arrays in flat evaluation.")
 parser.add_argument(
     "--flex_history_length",
     type=int,
@@ -243,6 +243,9 @@ parser.add_argument("--equiv_gcn_mlp_concat_checkpoint", type=str, default=None)
 parser.add_argument("--gcn_checkpoint", type=str, default=None)
 parser.add_argument("--ftnet_checkpoint", type=str, default=None)
 parser.add_argument("--flex_checkpoint", type=str, default=None)
+parser.add_argument("--equivgcn_eval_task", type=str, default=None)
+parser.add_argument("--ftnet_eval_task", type=str, default=None)
+parser.add_argument("--flex_eval_task", type=str, default=None)
 parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
 parser.add_argument("--model", choices=MODELS, default=None, help=argparse.SUPPRESS)
 parser.add_argument("--terrain", choices=tuple(TERRAINS), default=None, help=argparse.SUPPRESS)
@@ -453,7 +456,12 @@ def _worker_command(
         "--output_dir",
         str(output_dir),
         "--task",
-        EVAL_TASKS[model],
+        (
+            args_cli.equivgcn_eval_task if model == "EquivGCN" and args_cli.equivgcn_eval_task
+            else args_cli.ftnet_eval_task if model == "FTNet" and args_cli.ftnet_eval_task
+            else args_cli.flex_eval_task if model == "FLEX" and args_cli.flex_eval_task
+            else EVAL_TASKS[model]
+        ),
         "--checkpoint",
         str(checkpoint),
         "--seed",
@@ -473,6 +481,8 @@ def _worker_command(
 def _run_parent() -> int:
     if args_cli.num_envs <= 0:
         raise ValueError("--num_envs must be positive.")
+    if any(not 0.0 <= coefficient <= 1.0 for coefficient in args_cli.fault_coefficients):
+        raise ValueError("--fault_coefficients must all be in [0, 1].")
     if args_cli.flex_history_length <= 0:
         raise ValueError("--flex_history_length must be positive.")
     if args_cli.rough_duration <= 0.0 or args_cli.flat_duration <= 0.0:
@@ -685,6 +695,7 @@ def _run_worker() -> int:
     from isaaclab_rl.rsl_rl import RslRlBaseRunnerCfg, handle_deprecated_rsl_rl_cfg
     from isaaclab_tasks.utils.hydra import hydra_task_config
     from isaaclab_quadlocofault_rl.rsl_rl import CustomRslRlVecEnvWrapper
+    from isaaclab_quadlocofault import CustomManagerBasedRLEnv
 
     import isaaclab_tasks  # noqa: F401
     import isaaclab_quadlocofault_tasks  # noqa: F401
@@ -727,6 +738,8 @@ def _run_worker() -> int:
         # both moderate bounds to coef and severe probability to zero makes the
         # benchmark coefficient exact rather than random.
         fault_event = env_cfg.events.randomize_actuator_faults
+        # A fixed evaluation joint supersedes any training-time sampling set.
+        fault_event.params.pop("allowed_joint_indices", None)
         if args_cli.worker_fault_joints is not None:
             if env_cfg.scene.num_envs % len(args_cli.worker_fault_joints) != 0:
                 raise ValueError(
@@ -758,7 +771,9 @@ def _run_worker() -> int:
             failure_coef_moderate=float(args_cli.fault_coef),
             num_faults=1,
             fixed_joint_idx=fixed_joint_idx,
-            apply_once_per_episode=False,
+            apply_once_per_episode=True,
+            track_postfault_rewards=False,
+            skip_healthy_episodes=False,
         )
 
     def configure_rough(env_cfg) -> None:
@@ -1095,6 +1110,8 @@ def _run_worker() -> int:
         alive = torch.ones(env.num_envs, dtype=torch.bool, device=base_env.device)
         total_abs_vx_error = torch.tensor(0.0, device=base_env.device)
         post_abs_vx_error = torch.tensor(0.0, device=base_env.device)
+        post_abs_vx_error_by_env = torch.zeros(env.num_envs, device=base_env.device)
+        post_samples_by_env = torch.zeros(env.num_envs, device=base_env.device)
         total_abs_xy_error = torch.tensor(0.0, device=base_env.device)
         total_samples = 0
         post_samples = 0
@@ -1102,10 +1119,17 @@ def _run_worker() -> int:
         contact_history: list[list[float]] = []
         command_xy_history: list[list[float]] = []
         measured_xy_history: list[list[float]] = []
+        base_height_history: list[float] = []
         abs_vx_error_history: list[float] = []
         xy_error_history: list[float] = []
         fault_probability_history: list[list[float]] = []
         alive_history: list[bool] = []
+        joint_position_history = []
+        joint_velocity_history = []
+        joint_target_history = []
+        raw_action_history = []
+        fault_mask_history = []
+        all_alive_history = []
         plot_env_alive = True
         obs = env.get_observations()
 
@@ -1133,6 +1157,17 @@ def _run_worker() -> int:
                 obs, _, dones, _ = env.step(actions)
                 dones = dones.bool()
                 terminated = base_env.reset_terminated.bool()
+
+                if args_cli.joint_trace:
+                    robot = base_env.scene["robot"]
+                    joint_position_history.append(robot.data.joint_pos.detach().cpu().numpy().copy())
+                    joint_velocity_history.append(robot.data.joint_vel.detach().cpu().numpy().copy())
+                    joint_target_history.append(
+                        base_env.action_manager.get_term("joint_pos").processed_actions.detach().cpu().numpy().copy()
+                    )
+                    raw_action_history.append(actions.detach().cpu().numpy().copy())
+                    fault_mask_history.append(robot.faulty_joint_idx.detach().cpu().numpy().copy())
+                    all_alive_history.append((alive & ~terminated).detach().cpu().numpy().copy())
 
                 if marker_body_ids is not None:
                     asset = base_env.scene["robot"]
@@ -1162,6 +1197,8 @@ def _run_worker() -> int:
                     if step >= fault_step:
                         post_abs_vx_error += abs_vx_error[alive].sum()
                         post_samples += sample_count
+                        post_abs_vx_error_by_env += torch.where(alive, abs_vx_error, 0.0)
+                        post_samples_by_env += alive.float()
 
                 foot_forces = torch.linalg.vector_norm(
                     sensor.data.net_forces_w[:, foot_ids, :], dim=-1
@@ -1175,6 +1212,9 @@ def _run_worker() -> int:
                     )
                     command_xy_history.append(command[env_id, :2].cpu().tolist())
                     measured_xy_history.append(measured_xy[env_id].cpu().tolist())
+                    base_height_history.append(
+                        float(base_env.scene["robot"].data.root_pos_w[env_id, 2].item())
+                    )
                     abs_vx_error_history.append(float(abs_vx_error[env_id].item()))
                     xy_error_history.append(float(abs_xy_error[env_id].item()))
                     if fault_logits is None:
@@ -1189,6 +1229,7 @@ def _run_worker() -> int:
                     contact_history.append([float("nan")] * len(foot_names))
                     command_xy_history.append([float("nan"), float("nan")])
                     measured_xy_history.append([float("nan"), float("nan")])
+                    base_height_history.append(float("nan"))
                     abs_vx_error_history.append(float("nan"))
                     xy_error_history.append(float("nan"))
                     fault_probability_history.append(
@@ -1222,6 +1263,7 @@ def _run_worker() -> int:
             time_s=np.asarray(times, dtype=np.float32),
             command_xy_mps=np.asarray(command_xy_history, dtype=np.float32),
             measured_xy_mps=np.asarray(measured_xy_history, dtype=np.float32),
+            base_height_m=np.asarray(base_height_history, dtype=np.float32),
             abs_vx_error_mps=np.asarray(abs_vx_error_history, dtype=np.float32),
             xy_tracking_error_mps=xy_error_array,
             cumulative_ate_xy_mps=cumulative_ate_xy,
@@ -1235,7 +1277,29 @@ def _run_worker() -> int:
             fault_time_s=np.asarray(args_cli.fault_time, dtype=np.float32),
             environment_id=np.asarray(args_cli.plot_env_id, dtype=np.int64),
             checkpoint=np.asarray(str(Path(args_cli.checkpoint).resolve())),
+            **({
+                "actual_joint_names": np.asarray(base_env.scene["robot"].joint_names),
+                "joint_position_rad": np.asarray(joint_position_history, dtype=np.float32),
+                "joint_velocity_rad_s": np.asarray(joint_velocity_history, dtype=np.float32),
+                "joint_target_rad": np.asarray(joint_target_history, dtype=np.float32),
+                "raw_action": np.asarray(raw_action_history, dtype=np.float32),
+                "fault_mask": np.asarray(fault_mask_history, dtype=np.bool_),
+                "all_alive": np.asarray(all_alive_history, dtype=np.bool_),
+            } if args_cli.joint_trace else {}),
         )
+        fault_joint_results = None
+        if args_cli.worker_fault_joints is not None:
+            envs_per_joint = env.num_envs // len(args_cli.worker_fault_joints)
+            fault_joint_results = {}
+            for index, joint_name in enumerate(args_cli.worker_fault_joints):
+                start = index * envs_per_joint
+                stop = start + envs_per_joint
+                error = post_abs_vx_error_by_env[start:stop].sum()
+                samples = post_samples_by_env[start:stop].sum().clamp_min(1.0)
+                fault_joint_results[joint_name] = {
+                    "post_fault_ate_vx_mps": float((error / samples).item()),
+                    "survival_to_10s": float(alive[start:stop].float().mean().item()),
+                }
         return {
             "model": args_cli.model,
             "terrain": "flat",
@@ -1250,6 +1314,7 @@ def _run_worker() -> int:
             "post_fault_ate_vx_mps": float(
                 (post_abs_vx_error / max(post_samples, 1)).item()
             ),
+            "by_fault_joint": fault_joint_results,
             "ate_xy_mps": float((total_abs_xy_error / max(total_samples, 1)).item()),
             "survival_to_10s": float(alive.float().mean().item()),
             "num_resets_before_10s": int((~alive).sum().item()),
@@ -1259,11 +1324,7 @@ def _run_worker() -> int:
 
     def evaluate_latent(env, policy, policy_module, actor) -> dict:
         """Save raw EquivGCN fused-latent snapshots without plotting."""
-        required_attributes = (
-            "obs_hist_normalizer",
-            "gcn_encoder",
-            "fault_residual_encoder",
-        )
+        required_attributes = ("obs_hist_normalizer", "gcn_encoder")
         missing = [name for name in required_attributes if not hasattr(actor, name)]
         if missing:
             raise TypeError(
@@ -1281,20 +1342,43 @@ def _run_worker() -> int:
                 if step in collect_step_set:
                     history = obs["history"]
                     normalized_history = actor.obs_hist_normalizer(history)
-                    gcn_latent = actor.gcn_encoder(normalized_history).mean(dim=1)
-                    fault_logits, gamma, beta = actor.fault_residual_encoder(
-                        normalized_history
-                    )
+                    deficit_logits = None
+                    if not hasattr(actor, "fault_residual_encoder"):
+                        graph, fault_logits = actor.gcn_encoder(normalized_history)
+                        deficit_logits = fault_logits[:, 12:] if fault_logits.shape[-1] == 24 else None
+                        if deficit_logits is not None:
+                            fault_logits = fault_logits[:, :12]
+                        gcn_latent = graph.mean(dim=1)
+                        gamma = torch.zeros_like(gcn_latent)
+                        beta = torch.zeros_like(gcn_latent)
+                    elif actor.fault_node_injection:
+                        fault_logits = actor.fault_residual_encoder.forward_symmetric(
+                            normalized_history
+                        )
+                        fault_probability = torch.sigmoid(fault_logits).detach()
+                        graph = actor.gcn_encoder(normalized_history, fault_probability)
+                        gcn_latent = graph.mean(dim=1)
+                        gamma = torch.zeros_like(gcn_latent)
+                        beta = torch.zeros_like(gcn_latent)
+                    else:
+                        graph = actor.gcn_encoder(normalized_history)
+                        gcn_latent = graph.mean(dim=1)
+                        fault_logits, gamma, beta = actor.fault_residual_encoder(
+                            normalized_history
+                        )
                     fault_probability = torch.sigmoid(fault_logits)
                     fault_gate = fault_probability.amax(dim=1, keepdim=True)
-                    fused_latent = (
-                        (1.0 + fault_gate * gamma) * gcn_latent
-                        + fault_gate * beta
-                    )
+                    fused_latent = gcn_latent
+                    if actor.use_film:
+                        fused_latent = (
+                            (1.0 + fault_gate * gamma) * gcn_latent
+                            + fault_gate * beta
+                        )
                     snapshots.append(
                         {
                             "fused_latent": fused_latent.detach().float().cpu(),
                             "gcn_latent": gcn_latent.detach().float().cpu(),
+                            "graph_nodes": graph.detach().float().cpu(),
                             "fault_logits": fault_logits.detach().float().cpu(),
                             "fault_probability": fault_probability.detach().float().cpu(),
                             "fault_mask": base_env.scene[
@@ -1302,6 +1386,39 @@ def _run_worker() -> int:
                             ].faulty_joint_idx.detach().bool().cpu(),
                         }
                     )
+                    if deficit_logits is not None:
+                        snapshots[-1]["motor_deficit_logits"] = deficit_logits.detach().float().cpu()
+                    if getattr(actor, "actor_head_type", None) in ("pooled_sym", "side_pooled_sym"):
+                        # Exact direct-branch input to the action MLP.
+                        policy_observation = actor.obs_normalizer(obs["policy"])
+                        snapshots[-1]["policy_observation"] = (
+                            policy_observation.detach().float().cpu()
+                        )
+                        if actor.actor_head_type == "side_pooled_sym":
+                            graph_input = torch.cat(
+                                (graph[:, :7].mean(dim=1), graph[:, 7:].mean(dim=1)), dim=-1
+                            )
+                        else:
+                            graph_input = gcn_latent
+                        snapshots[-1]["actor_input"] = torch.cat(
+                            (policy_observation, graph_input), dim=-1
+                        ).detach().float().cpu()
+                    if hasattr(actor.gcn_encoder, "fault_gcn3"):
+                        # Keep the deep fault head's intermediate node features
+                        # for checking whether its extra message passing smooths
+                        # information across joints.
+                        encoder = actor.gcn_encoder
+                        projected = encoder.project_nodes(normalized_history)
+                        first = encoder._fault_features(projected)
+                        second = torch.nn.functional.elu(
+                            encoder.fault_gcn2(first, encoder.adj_norm)
+                        )
+                        third = torch.nn.functional.elu(
+                            encoder.fault_gcn3(second, encoder.adj_norm)
+                        )
+                        snapshots[-1]["fault_graph_layers"] = torch.stack(
+                            (projected, first, second, third), dim=0
+                        ).detach().float().cpu()
 
                 if step == collect_steps[-1]:
                     break
@@ -1341,12 +1458,45 @@ def _run_worker() -> int:
             gcn_latent=torch.stack(
                 [snapshot["gcn_latent"] for snapshot in snapshots], dim=0
             ).numpy(),
+            policy_observation=(
+                torch.stack(
+                    [snapshot["policy_observation"] for snapshot in snapshots], dim=0
+                ).numpy()
+                if "policy_observation" in snapshots[0]
+                else np.empty((0,), dtype=np.float32)
+            ),
+            actor_input=(
+                torch.stack(
+                    [snapshot["actor_input"] for snapshot in snapshots], dim=0
+                ).numpy()
+                if "actor_input" in snapshots[0]
+                else np.empty((0,), dtype=np.float32)
+            ),
+            graph_nodes=torch.stack(
+                [snapshot["graph_nodes"] for snapshot in snapshots], dim=0
+            ).numpy(),
+            fault_graph_layers=(
+                torch.stack(
+                    [snapshot["fault_graph_layers"] for snapshot in snapshots], dim=0
+                ).numpy()
+                if "fault_graph_layers" in snapshots[0]
+                else np.empty((0,), dtype=np.float32)
+            ),
             fault_logits=torch.stack(
                 [snapshot["fault_logits"] for snapshot in snapshots], dim=0
             ).numpy(),
+            motor_deficit_logits=(
+                torch.stack([snapshot["motor_deficit_logits"] for snapshot in snapshots], dim=0).numpy()
+                if "motor_deficit_logits" in snapshots[0]
+                else np.empty((0,), dtype=np.float32)
+            ),
             fault_probability=torch.stack(
                 [snapshot["fault_probability"] for snapshot in snapshots], dim=0
             ).numpy(),
+            prediction_kind=np.asarray(
+                "joint_fault_strength" if "JointFaultStrength" in args_cli.task
+                else "motor_deficit" if "MotorDeficit" in args_cli.task else "fault_probability"
+            ),
             fault_labels=fault_labels.numpy(),
             fault_mask=fault_masks.numpy(),
             joint_names=np.asarray(asset.joint_names),
@@ -1394,6 +1544,8 @@ def _run_worker() -> int:
             cfg=env_cfg,
             render_mode="rgb_array" if args_cli.video else None,
         )
+        if "Unitree-Go2" in args_cli.task and not isinstance(env.unwrapped, CustomManagerBasedRLEnv):
+            raise TypeError("Go2 tasks must use CustomManagerBasedRLEnv for shared policy/history observations.")
         if args_cli.debug_fault_vis:
             marker_cfg = RAY_CASTER_MARKER_CFG.replace(
                 prim_path="/Visuals/faulty_joint"

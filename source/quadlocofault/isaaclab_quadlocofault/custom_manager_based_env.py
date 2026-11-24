@@ -11,7 +11,8 @@ from typing import Any
 import omni.log
 from isaacsim.core.simulation_manager import SimulationManager
 from isaaclab.utils.timer import Timer
-from isaaclab.managers import ActionManager, ObservationManager, EventManager, RecorderManager
+from isaaclab.managers import ActionManager, EventManager, RecorderManager
+from .shared_history_observation_manager import SharedHistoryObservationManager
 from .custom_manager_based_env_cfg import CustomManagerBasedEnvCfg
 from isaaclab.envs import ManagerBasedEnv
 from isaaclab.scene import InteractiveScene
@@ -147,7 +148,7 @@ class CustomManagerBasedEnv(ManagerBasedEnv):
         self.action_manager = ActionManager(self.cfg.actions, self)
         print("[INFO] Action Manager: ", self.action_manager)
         # -- observation manager
-        self.observation_manager = ObservationManager(self.cfg.observations, self)
+        self.observation_manager = SharedHistoryObservationManager(self.cfg.observations, self)
         print("[INFO] Observation Manager:", self.observation_manager)
 
         # perform events at the start of the simulation
@@ -175,14 +176,15 @@ class CustomManagerBasedEnv(ManagerBasedEnv):
         self.scene.write_data_to_sim()
         self.sim.forward()
         # if sensors are added to the scene, make sure we render to reflect changes in reset
-        if self.sim.has_rtx_sensors() and self.cfg.rerender_on_reset:
-            self.sim.render()
+        if self.sim.has_rtx_sensors() and self.cfg.num_rerenders_on_reset > 0:
+            for _ in range(self.cfg.num_rerenders_on_reset):
+                self.sim.render()
 
         # trigger recorder terms for post-reset calls
         self.recorder_manager.record_post_reset(env_ids)
 
         # compute observations
-        self.obs_buf = self.observation_manager.compute()
+        self.obs_buf = self.observation_manager.compute(update_history=True)
 
         if self.cfg.wait_for_textures and self.sim.has_rtx_sensors():
             while SimulationManager.assets_loading():

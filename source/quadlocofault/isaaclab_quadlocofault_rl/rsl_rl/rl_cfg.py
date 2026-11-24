@@ -258,6 +258,15 @@ class RslRlGCNActorCfg:
     graph_reflection_equivariant: bool = True
     """Canonicalize reflected physical inputs in the 14-node graph encoder."""
 
+    use_global_attention: bool = False
+    """Let each joint attend to all joint nodes in the TotalEquivGCN action head."""
+
+    fault_selected_swap: bool = False
+    """Use classified fault side to swap dynamics nodes before the joint action MLP."""
+
+    fault_swap_threshold: float = 0.5
+    """Minimum predicted fault probability before selecting a latent swap."""
+
     graph_encoder_type: str = "equivariant_14"
     """Graph backend when the healthy encoder uses a GCN."""
 
@@ -277,7 +286,10 @@ class RslRlGCNActorCfg:
     """Apply fault classification loss; when false, feed raw trainable logits as an RL latent."""
 
     fault_encoder_type: str = "tcn"
-    """Fault-history encoder used by EquivGCN: ``"tcn"`` or ``"mlp"``."""
+    """Fault encoder: TCN/MLP for EquivGCN, or graph_staged for StagedFaultGraphActor."""
+
+    fault_node_injection: bool = False
+    """Append a symmetric joint-fault probability to each graph joint node."""
 
     fault_mlp_hidden_dims: tuple[int, ...] | list[int] = (128, 64)
     """Hidden layers of the optional fault-residual MLP."""

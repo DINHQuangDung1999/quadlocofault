@@ -10,7 +10,7 @@ import time
 import torch
 
 import rsl_rl
-from algorithms import PPO, PPOFTNet, PPOPINN, PPODreamFLEX, PPOGCN, PPOEquivGCN
+from algorithms import PPO, PPOFTNet, PPOPINN, PPODreamFLEX, PPOGCN, PPOEquivGCN, PPOEquivGCNMotorDeficit, PPOEquivGCNJointFaultStrength
 from rsl_rl.runners import OnPolicyRunner
 from rsl_rl.env import VecEnv
 from rsl_rl.utils import check_nan, resolve_callable
@@ -54,6 +54,8 @@ class CustomOnPolicyRunner(OnPolicyRunner):
                         "PPODreamFLEX": PPODreamFLEX,
                         "PPOGCN": PPOGCN,
                         "PPOEquivGCN": PPOEquivGCN,
+                        "PPOEquivGCNMotorDeficit": PPOEquivGCNMotorDeficit,
+                        "PPOEquivGCNJointFaultStrength": PPOEquivGCNJointFaultStrength,
                     }
         # Create the algorithm
         alg_class: PPOFTNet | PPOPINN | PPODreamFLEX | PPOGCN | PPOEquivGCN = algorithms[

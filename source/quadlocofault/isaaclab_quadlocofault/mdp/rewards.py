@@ -85,6 +85,28 @@ def healthy_stand_still_joint_deviation_l1(
     return deviation * standing
 
 
+def fault_aware_stand_still_joint_deviation_l1(
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    linear_command_threshold: float = 0.1,
+    angular_command_threshold: float = 0.1,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+) -> torch.Tensor:
+    """Penalize healthy-joint pose deviation at near-zero commands, even after a fault."""
+    asset: Articulation = env.scene[asset_cfg.name]
+    command = env.command_manager.get_command(command_name)
+    standing = (torch.norm(command[:, :2], dim=1) < linear_command_threshold) & (
+        torch.abs(command[:, 2]) < angular_command_threshold
+    )
+    deviation = torch.abs(
+        asset.data.joint_pos[:, asset_cfg.joint_ids]
+        - asset.data.default_joint_pos[:, asset_cfg.joint_ids]
+    )
+    if hasattr(asset, "faulty_joint_idx"):
+        deviation = deviation * (~asset.faulty_joint_idx[:, asset_cfg.joint_ids].bool())
+    return deviation.sum(dim=1) * standing
+
+
 def healthy_joint_deviation_l1(
     env: ManagerBasedRLEnv,
     asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
@@ -97,6 +119,22 @@ def healthy_joint_deviation_l1(
     """
     asset: Articulation = env.scene[asset_cfg.name]
     deviation = torch.abs(
+        asset.data.joint_pos[:, asset_cfg.joint_ids]
+        - asset.data.default_joint_pos[:, asset_cfg.joint_ids]
+    )
+    if hasattr(asset, "faulty_joint_idx"):
+        healthy_joint_mask = ~asset.faulty_joint_idx[:, asset_cfg.joint_ids].bool()
+        deviation = torch.where(healthy_joint_mask, deviation, torch.zeros_like(deviation))
+    return torch.sum(deviation, dim=1)
+
+
+def healthy_joint_deviation_l2(
+    env: ManagerBasedRLEnv,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+) -> torch.Tensor:
+    """Sum squared default-pose deviations over healthy joints only."""
+    asset: Articulation = env.scene[asset_cfg.name]
+    deviation = torch.square(
         asset.data.joint_pos[:, asset_cfg.joint_ids]
         - asset.data.default_joint_pos[:, asset_cfg.joint_ids]
     )
@@ -274,6 +312,32 @@ def faulty_leg_contact_reward(
     foot_contact_force = torch.norm(contact_sensor.data.net_forces_w[:, foot_sensor_ids, :], dim=-1)
     faulty_contacts = (foot_contact_force > threshold).float() * faulty_leg_mask
     return torch.sum(faulty_contacts, dim=1)
+
+
+def healthy_foot_stand_contact_penalty(
+    env: ManagerBasedRLEnv,
+    sensor_cfg: SceneEntityCfg,
+    asset_cfg: SceneEntityCfg,
+    command_name: str,
+    threshold: float = 1.0,
+    linear_command_threshold: float = 0.05,
+    angular_command_threshold: float = 0.05,
+) -> torch.Tensor:
+    """Count healthy feet without contact under a near-zero velocity command."""
+    asset: Articulation = env.scene[asset_cfg.name]
+    contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    command = env.command_manager.get_command(command_name)
+    standing = (torch.norm(command[:, :2], dim=1) < linear_command_threshold) & (
+        torch.abs(command[:, 2]) < angular_command_threshold
+    )
+
+    foot_sensor_ids, foot_names = contact_sensor.find_bodies(".*_foot", preserve_order=True)
+    healthy_leg_mask = 1.0 - _get_faulty_leg_mask(asset, foot_names)
+    contact_force = torch.norm(
+        contact_sensor.data.net_forces_w[:, foot_sensor_ids, :], dim=-1
+    )
+    missing_healthy_contact = (contact_force <= threshold).float() * healthy_leg_mask
+    return torch.sum(missing_healthy_contact, dim=1) * standing.float()
 
 
 def faulty_leg_vertical_load(
@@ -474,6 +538,33 @@ class FaultyFootInwardLateralPositionL2(FaultyHipFootLateralDeviationL2):
         inward_error = torch.relu(nominal_outward_offset - signed_lateral_offset)
         faulty_leg_mask = _get_faulty_leg_mask(self.asset, self.foot_names)
         return torch.sum(torch.square(inward_error) * faulty_leg_mask, dim=1)
+
+
+class FaultyFootLateralDeviationL2(FaultyHipFootLateralDeviationL2):
+    """Penalize inward and outward lateral displacement only on faulty legs."""
+
+    def __call__(
+        self,
+        env: ManagerBasedRLEnv,
+        asset_cfg: SceneEntityCfg,
+    ) -> torch.Tensor:
+        foot_to_hip_w = (
+            self.asset.data.body_pos_w[:, self.foot_ids, :]
+            - self.asset.data.body_pos_w[:, self.hip_body_ids, :]
+        )
+        yaw_w = yaw_quat(self.asset.data.root_quat_w)
+        yaw_feet = yaw_w.unsqueeze(1).expand(-1, self.num_feet, -1).reshape(-1, 4)
+        foot_to_hip_b = quat_rotate_inverse(
+            yaw_feet, foot_to_hip_w.reshape(-1, 3)
+        ).view(self.asset.num_instances, self.num_feet, 3)
+        lateral_offset = foot_to_hip_b[..., 1]
+
+        if self.nominal_lateral_offset is None:
+            self.nominal_lateral_offset = lateral_offset.detach().mean(dim=0, keepdim=True)
+
+        faulty_leg_mask = _get_faulty_leg_mask(self.asset, self.foot_names)
+        lateral_deviation_l2 = torch.square(lateral_offset - self.nominal_lateral_offset)
+        return torch.sum(lateral_deviation_l2 * faulty_leg_mask, dim=1)
 
 
 def faulty_leg_link_contact_reward(
@@ -708,16 +799,13 @@ def joint_motion_cosmetic(env, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot
             raise ValueError(f'Must be either front or rear leg instead of {name}.')
     return torch.sum(rew, dim=1)
 
-def vhip_style_reward_ftnet(
+def _vhip_components_ftnet(
     env,
     sensor_cfg: SceneEntityCfg,
     asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
     contact_threshold: float = 1.0,
-    theta_scale: float = 1.0,
-    theta_ddot_scale: float = 1.0,
-    support_dist_scale: float = 1.0,
 ):
-    """Compute the three FT-Net VHIP heuristic terms.
+    """Compute and cache the three unweighted FT-Net VHIP terms for one step.
 
     The support-polygon term is evaluated on the convex hull of the feet that
     are currently in contact. This avoids connecting FL/FR/RL/RR in a
@@ -725,6 +813,11 @@ def vhip_style_reward_ftnet(
     swing. Environments with no valid contact receive zero VHIP angle and
     acceleration instead of measuring against the world origin.
     """
+    cache_key = (env.common_step_counter, asset_cfg.name, sensor_cfg.name, contact_threshold)
+    cache = getattr(env, "_ftnet_vhip_components_cache", None)
+    if cache is not None and cache[0] == cache_key:
+        return cache[1]
+
     asset = env.scene[asset_cfg.name]
     contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
 
@@ -799,6 +892,52 @@ def vhip_style_reward_ftnet(
     dist = torch.where(hull_edge, dist, torch.zeros_like(dist))
     d_max = dist.max(dim=1).values
 
+    components = (theta, theta_ddot, d_max)
+    env._ftnet_vhip_components_cache = (cache_key, components)
+    return components
+
+
+def vhip_angle_reward_ftnet(
+    env,
+    sensor_cfg: SceneEntityCfg,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    contact_threshold: float = 1.0,
+):
+    """Return the unweighted FT-Net VHIP angle for separate reward logging."""
+    return _vhip_components_ftnet(env, sensor_cfg, asset_cfg, contact_threshold)[0]
+
+
+def vhip_acceleration_reward_ftnet(
+    env,
+    sensor_cfg: SceneEntityCfg,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    contact_threshold: float = 1.0,
+):
+    """Return the unweighted squared FT-Net VHIP angular acceleration."""
+    return _vhip_components_ftnet(env, sensor_cfg, asset_cfg, contact_threshold)[1]
+
+
+def vhip_support_distance_reward_ftnet(
+    env,
+    sensor_cfg: SceneEntityCfg,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    contact_threshold: float = 1.0,
+):
+    """Return the unweighted FT-Net COM-to-support-polygon distance."""
+    return _vhip_components_ftnet(env, sensor_cfg, asset_cfg, contact_threshold)[2]
+
+
+def vhip_style_reward_ftnet(
+    env,
+    sensor_cfg: SceneEntityCfg,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    contact_threshold: float = 1.0,
+    theta_scale: float = 1.0,
+    theta_ddot_scale: float = 1.0,
+    support_dist_scale: float = 1.0,
+):
+    """Return the original combined FT-Net VHIP reward for existing callers."""
+    theta, theta_ddot, d_max = _vhip_components_ftnet(env, sensor_cfg, asset_cfg, contact_threshold)
     return theta_scale * theta + theta_ddot_scale * theta_ddot + support_dist_scale * d_max
 
 

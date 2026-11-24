@@ -32,11 +32,12 @@ parser.add_argument("--video_folder", type=str, default=None, help="Directory fo
 parser.add_argument("--fault_coef", type=float, default=None, help="Fixed motor strength for the selected fault joint.")
 parser.add_argument("--fault_time", type=float, default=0.0, help="Time in seconds before applying a fixed fault.")
 parser.add_argument("--viewer_side", choices=("left", "right"), default=None, help="Robot side shown by the viewer.")
+parser.add_argument("--follow_camera", action="store_true", help="Keep the video viewport centered on the robot.")
 parser.add_argument(
     "--disable_fabric", action="store_true", default=False, help="Disable fabric and use USD I/O operations."
 )
 parser.add_argument("--num_envs", type=int, default=None, help="Number of environments to simulate.")
-parser.add_argument("--task", type=str, default=None, help="Name of the task.")
+parser.add_argument("--task", type=str, default="EquivGCN-V84-CompleteFault-MixedTerrain-Unitree-Go2-Play-v0", help="Name of the task.")
 parser.add_argument(
     "--terrain_type",
     type=str,
@@ -161,6 +162,18 @@ parser.add_argument(
     default=0,
     help="Stop after this many simulation steps when logging; zero runs indefinitely.",
 )
+parser.add_argument(
+    "--history_record_steps",
+    type=int,
+    default=0,
+    help="Record and verify this many policy/history steps for environment 0, then stop.",
+)
+parser.add_argument(
+    "--history_record_output",
+    type=str,
+    default=None,
+    help="Output .pt file for the history rollout; defaults beside the checkpoint.",
+)
 # append RSL-RL cli arguments
 cli_args.add_rsl_rl_args(parser)
 # append AppLauncher cli args
@@ -216,6 +229,7 @@ from isaaclab_rl.rsl_rl import (
     handle_deprecated_rsl_rl_cfg,
 )
 from isaaclab_quadlocofault_rl.rsl_rl import CustomRslRlVecEnvWrapper
+from isaaclab_quadlocofault import CustomManagerBasedRLEnv
 from isaaclab_rl.utils.pretrained_checkpoint import get_published_pretrained_checkpoint
 
 import isaaclab_tasks  # noqa: F401
@@ -636,6 +650,8 @@ def save_fused_latent_tsne(
 @hydra_task_config(args_cli.task, args_cli.agent)
 def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
     """Play with RSL-RL agent."""
+    if args_cli.history_record_steps < 0:
+        raise ValueError("--history_record_steps must be non-negative.")
     if args_cli.export_only and args_cli.export is None:
         raise ValueError("--export_only requires --export.")
     if args_cli.fault_motion_steps < 0:
@@ -672,13 +688,17 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         if not hasattr(env_cfg.events, "randomize_actuator_faults"):
             raise AttributeError("--fault_joint requires the randomize_actuator_faults event.")
         fault_event = env_cfg.events.randomize_actuator_faults
+        # A fixed playback joint overrides any training-time sampling subset.
+        fault_event.params.pop("allowed_joint_indices", None)
         fault_event.params["fixed_joint_idx"] = FAULT_JOINT_NAMES.index(args_cli.fault_joint)
         print(f"[INFO] Fixed actuator fault joint: {args_cli.fault_joint}")
     if args_cli.fault_coef is not None:
         if not 0.0 <= args_cli.fault_coef <= 1.0:
             raise ValueError("--fault_coef must be between 0 and 1.")
         fault_event = env_cfg.events.randomize_actuator_faults
-        fault_event.params.update(severe_fault_prob=1.0, failure_coef_severe=args_cli.fault_coef,
+        # The severe branch samples uniformly from 0 to failure_coef_severe.
+        # Select the moderate branch with equal bounds for an exact coefficient.
+        fault_event.params.update(severe_fault_prob=0.0, failure_coef_severe=args_cli.fault_coef,
                                   failure_coef_moderate=args_cli.fault_coef, apply_once_per_episode=True)
         # A requested fixed fault must not be skipped by V8.4/V8.5's healthy-episode mix.
         env_cfg.events.reset_actuator_gains.params["healthy_episode_prob"] = 0.0
@@ -726,6 +746,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
     # create isaac environment
     env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
+    if "Unitree-Go2" in args_cli.task and not isinstance(env.unwrapped, CustomManagerBasedRLEnv):
+        raise TypeError("Go2 tasks must use CustomManagerBasedRLEnv for shared policy/history observations.")
 
     # Video rendering also has a viewport, even when the app runs headless.
     if not args_cli.headless or args_cli.video:
@@ -812,12 +834,72 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
     # reset environment
     obs = env.get_observations()
+    history_record = None
+    if args_cli.history_record_steps:
+        if "history" not in obs or obs["history"].ndim != 3:
+            raise ValueError("History recording requires an unflattened history observation group.")
+        history_record = {
+            "policy": [obs["policy"][0].detach().cpu().clone()],
+            "history": [obs["history"][0].detach().cpu().clone()],
+            "raw_actions": [],
+            "applied_actions": [],
+            "dones": [],
+        }
+    if isinstance(env.unwrapped, CustomManagerBasedRLEnv):
+        command_cfg = env_cfg.commands.base_velocity
+        commanded_velocity = env.unwrapped.command_manager.get_command("base_velocity")
+        observation_manager = env.unwrapped.observation_manager
+
+        def observed_command(group_name: str):
+            names = observation_manager._group_obs_term_names[group_name]
+            dims = observation_manager._group_obs_term_dim[group_name]
+            command_index = names.index("velocity_commands")
+            start = sum(math.prod(dim[-1:]) for dim in dims[:command_index])
+            width = math.prod(dims[command_index][-1:])
+            group_obs = obs[group_name]
+            if group_name == "history":
+                group_obs = group_obs[:, -1]
+            return group_obs[:, start : start + width]
+
+        policy_velocity_command = observed_command("policy")
+        history_velocity_command = observed_command("history") if "history" in obs else None
+        print(
+            "[INFO] Play velocity command: "
+            f"configured x={command_cfg.ranges.lin_vel_x}, "
+            f"standing_probability={command_cfg.rel_standing_envs}, "
+            f"manager={commanded_velocity[0].tolist()}, "
+            f"policy={policy_velocity_command[0].tolist()}, "
+            f"history_latest={history_velocity_command[0].tolist() if history_velocity_command is not None else None}"
+        )
+        if not torch.allclose(policy_velocity_command, commanded_velocity):
+            raise RuntimeError("The policy observation does not contain the command manager's velocity command.")
+        if history_velocity_command is not None and not torch.allclose(
+            history_velocity_command, policy_velocity_command
+        ):
+            raise RuntimeError("The newest history frame does not contain the current velocity command.")
+        if (
+            command_cfg.ranges.lin_vel_x[0] == command_cfg.ranges.lin_vel_x[1]
+            and command_cfg.ranges.lin_vel_x[0] != 0.0
+            and command_cfg.rel_standing_envs == 0.0
+            and not torch.allclose(
+                commanded_velocity[:, 0],
+                torch.full_like(commanded_velocity[:, 0], command_cfg.ranges.lin_vel_x[0]),
+            )
+        ):
+            raise RuntimeError("The Play environment did not initialize its fixed forward velocity command.")
     timestep = 0
     # simulate environment
     while simulation_app.is_running():
         start_time = time.time()
         # run everything in inference mode
         asset = env.unwrapped.scene["robot"]
+        if args_cli.video and args_cli.follow_camera:
+            x, y, z = asset.data.root_pos_w[0].detach().cpu().tolist()
+            side = -1.0 if args_cli.viewer_side == "left" else 1.0
+            env.unwrapped.sim.set_camera_view(
+                eye=(x - 2.0, y + side * 2.0, z + 1.0),
+                target=(x, y, z),
+            )
         # breakpoint()
         # Vis debug joint fault
         if (
@@ -857,12 +939,12 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             #     print(asset.motors_strength[_env_idx])        
         
         with torch.inference_mode():
-            history = obs["history"]
+            history = obs.get("history")
             if fault_tcn is not None:
-                if history.ndim != 3 or history.shape[-1] != 45:
+                if history is None or history.ndim != 3 or history.shape[-1] != 45:
                     raise ValueError(
                         "Fault TCN requires obs['history'] shaped [num_envs, history_length, 45], "
-                        f"got {tuple(history.shape)}."
+                        f"got {None if history is None else tuple(history.shape)}."
                     )
                 fault_logits, _, _ = fault_tcn(history)
                 if fault_logits.shape[-1] == 13:
@@ -890,8 +972,20 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
                 actions, _ = outputs 
             else:
                 actions = outputs
+            if timestep in (0, 100, 200):
+                clip = agent_cfg.clip_actions
+                clipped_joints = int((actions[0].abs() > clip).sum().item()) if clip is not None else 0
+                print(
+                    f"[INFO] Play step {timestep}: "
+                    f"command={env.unwrapped.command_manager.get_command('base_velocity')[0].tolist()}, "
+                    f"action_max={actions[0].abs().max().item():.3f}, "
+                    f"clipped_joints={clipped_joints}/{actions.shape[-1]}, "
+                    f"body_vx={asset.data.root_lin_vel_b[0, 0].item():.3f} m/s"
+                )
 
             if args_cli.collect_fused_latent and timestep == args_cli.latent_collect_step:
+                if history is None:
+                    raise ValueError("Fused-latent collection requires a history observation group.")
                 fused_latent = compute_fused_latent(actor, history)
                 save_fused_latent_tsne(
                     fused_latent=fused_latent,
@@ -906,6 +1000,15 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
             # env stepping
             obs, _, dones, _ = env.step(actions)
+            if history_record is not None:
+                history_record["raw_actions"].append(actions[0].detach().cpu().clone())
+                applied_actions = actions[0]
+                if agent_cfg.clip_actions is not None:
+                    applied_actions = applied_actions.clamp(-agent_cfg.clip_actions, agent_cfg.clip_actions)
+                history_record["applied_actions"].append(applied_actions.detach().cpu().clone())
+                history_record["dones"].append(bool(dones[0].item()))
+                history_record["policy"].append(obs["policy"][0].detach().cpu().clone())
+                history_record["history"].append(obs["history"][0].detach().cpu().clone())
             if fault_motion_logger is not None:
                 fault_motion_logger.record(timestep)
             # reset recurrent states for episodes that have terminated
@@ -935,6 +1038,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             #     print("Fault pred pos rate:", predicted_positive_rate)
 
         timestep += 1
+        if history_record is not None and timestep >= args_cli.history_record_steps:
+            break
         if (
             fault_motion_logger is not None
             and args_cli.fault_motion_steps > 0
@@ -953,6 +1058,32 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
     if fault_motion_logger is not None:
         fault_motion_logger.close()
+    if history_record is not None:
+        if not history_record["raw_actions"]:
+            raise RuntimeError("The simulator stopped before any history steps were recorded.")
+        record = {
+            key: torch.stack(values) if key != "dones" else torch.tensor(values, dtype=torch.bool)
+            for key, values in history_record.items()
+        }
+        latest_error = (record["history"][:, -1] - record["policy"]).abs().max().item()
+        shift_errors = [
+            (record["history"][step + 1, :-1] - record["history"][step, 1:]).abs().max().item()
+            for step in range(timestep)
+            if not record["dones"][step]
+        ]
+        shift_error = max(shift_errors, default=0.0)
+        output_path = args_cli.history_record_output or os.path.join(
+            os.path.dirname(resume_path), f"history_rollout_{timestep}steps.pt"
+        )
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+        torch.save(record, output_path)
+        status = "PASS" if latest_error <= 1e-6 and shift_error <= 1e-6 else "FAIL"
+        print(
+            f"[INFO] History verification {status}: saved {timestep} steps to {output_path}; "
+            f"latest_frame_max_error={latest_error:.6g}, "
+            f"shift_max_error={shift_error:.6g}, "
+            f"resets={record['dones'].sum().item()}"
+        )
     # close the simulator
     env.close()
 

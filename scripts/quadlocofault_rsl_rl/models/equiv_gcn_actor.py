@@ -8,10 +8,128 @@ import torch.nn.functional as F
 from tensordict import TensorDict
 
 from modules import GCNLayer, TemporalConvBlock
-from models.gcn_actor import GCNTemporalEncoder
 from rsl_rl.modules import MLP, EmpiricalNormalization, HiddenState
 from rsl_rl.modules.distribution import Distribution
 from rsl_rl.utils import resolve_callable
+
+
+class GCNTemporalEncoder(nn.Module):
+    """Encode a ``[q, qdot, previous_action, omega, gravity, command]`` history."""
+
+    ISAAC_JOINT_ORDER = (
+        "FL_hip_joint", "FR_hip_joint", "RL_hip_joint", "RR_hip_joint",
+        "FL_thigh_joint", "FR_thigh_joint", "RL_thigh_joint", "RR_thigh_joint",
+        "FL_calf_joint", "FR_calf_joint", "RL_calf_joint", "RR_calf_joint",
+    )
+    LEG_GROUPED_JOINT_IDS = (0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11)
+
+    def __init__(
+        self,
+        num_nodes: int,
+        node_dim: int,
+        node_base_dim: int,
+        projection_dim: int,
+        gcn_hidden_dim: int,
+        tcn_hidden_dim: int,
+        tcn_out_dim: int,
+        gcn_out_dim: int,
+        edges: list[tuple[int, int]],
+    ) -> None:
+        super().__init__()
+        self.node_dim = node_dim
+        self.node_base_dim = node_base_dim
+        self.num_nodes = num_nodes
+        self.num_joints = num_nodes - 1
+        if self.num_joints != 12 or node_dim != 3 or node_base_dim != 9:
+            raise ValueError(
+                "GCNTemporalEncoder requires 12 joints with three features per joint "
+                "and nine base/command features."
+            )
+        self.projection_dim = projection_dim
+        self.tcn_hidden_dim = tcn_hidden_dim
+        self.gcn_hidden_dim = gcn_hidden_dim
+        self.tcn_out_dim = tcn_out_dim
+        self.gcn_out_dim = gcn_out_dim
+        adj = self._build_adj(num_nodes, edges)
+        self.register_buffer("adj_norm", self._normalize_adj(adj))
+        self.register_buffer(
+            "joint_permutation",
+            torch.tensor(self.LEG_GROUPED_JOINT_IDS, dtype=torch.long),
+        )
+        # ``joint_permutation`` converts Isaac Lab joint order into GCN node
+        # order (grouped by leg). Predictions returned to PPO must use the
+        # original Isaac Lab order so they align with ``faulty_joint_idx``.
+        self.register_buffer("inverse_joint_permutation", torch.argsort(self.joint_permutation))
+
+        self.mlp_joint = nn.Sequential(
+            nn.LazyLinear(128),
+            nn.ELU(),
+            nn.Linear(128, 64),
+            nn.ELU(),
+            nn.Linear(64, tcn_out_dim)
+        )
+
+        self.mlp_base = nn.Sequential(
+            nn.LazyLinear(128),
+            nn.ELU(),
+            nn.Linear(128, 64),
+            nn.ELU(),
+            nn.Linear(64, tcn_out_dim)
+        )
+
+        self.gcn1 = GCNLayer(tcn_out_dim, gcn_hidden_dim)
+        self.gcn2 = GCNLayer(gcn_hidden_dim, gcn_out_dim)
+        # self.gcn3 = GCNLayer(gcn_hidden_dim, gcn_out_dim)
+
+    @staticmethod
+    def _build_adj(num_nodes: int, edges: list[tuple[int, int]]) -> torch.Tensor:
+        adj = torch.zeros(num_nodes, num_nodes)
+        for i, j in edges:
+            adj[i, j] = 1.0
+            adj[j, i] = 1.0
+        adj = adj + torch.eye(num_nodes)
+        return adj
+
+    @staticmethod
+    def _normalize_adj(adj: torch.Tensor) -> torch.Tensor:
+        degree = adj.sum(dim=1)
+        degree_inv_sqrt = torch.pow(degree, -0.5)
+        degree_inv_sqrt[torch.isinf(degree_inv_sqrt)] = 0.0
+        d_inv_sqrt = torch.diag(degree_inv_sqrt)
+        return d_inv_sqrt @ adj @ d_inv_sqrt
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        batch_size, history_length, feature_dim = x.shape
+        expected_dim = self.node_base_dim + self.num_joints * self.node_dim
+        if feature_dim != expected_dim:
+            raise ValueError(f"Expected input feature_dim={expected_dim}, got {feature_dim}")
+
+        position = x[:, :, :self.num_joints]
+        velocity = x[:, :, self.num_joints:2 * self.num_joints]
+        previous_action = x[:, :, 2 * self.num_joints:3 * self.num_joints]
+        x_base = x[:, :, 3 * self.num_joints:3 * self.num_joints + self.node_base_dim]
+        x_joints = torch.stack(
+            [
+                position[:, :, self.joint_permutation],
+                velocity[:, :, self.joint_permutation],
+                previous_action[:, :, self.joint_permutation],
+            ],
+            dim=-1,
+        )
+        B, H, D = x.shape
+
+        x_joints = x_joints.permute(0,2,1,3).flatten(2,3)
+        x_joints = self.mlp_joint(x_joints)
+
+        x_base = self.mlp_base(x_base.flatten(1,2)).unsqueeze(1)
+        x_graphs = torch.concat([x_joints, x_base], dim = 1)
+
+        # breakpoint()
+        hid = F.elu(self.gcn1(x_graphs, self.adj_norm))
+        hid = F.elu(self.gcn2(hid, self.adj_norm))
+        # hid = F.elu(self.gcn3(hid, self.adj_norm))
+        # breakpoint()
+        return hid
 
 
 class EquivGCNTemporalEncoder(nn.Module):
@@ -43,6 +161,8 @@ class EquivGCNTemporalEncoder(nn.Module):
         gcn_hidden_dim: int,
         gcn_out_dim: int,
         canonicalize_reflection: bool = True,
+        num_gcn_layers: int = 2,
+        fault_node_injection: bool = False,
     ) -> None:
         super().__init__()
         if node_dim != 3:
@@ -51,6 +171,7 @@ class EquivGCNTemporalEncoder(nn.Module):
             raise ValueError(f"EquivGCNTemporalEncoder expects nine base features, got {node_base_dim}.")
 
         self.canonicalize_reflection = canonicalize_reflection
+        self.fault_node_injection = fault_node_injection
         self.node_dim = node_dim
         self.node_base_dim = node_base_dim
         self.num_joints = 12
@@ -70,16 +191,20 @@ class EquivGCNTemporalEncoder(nn.Module):
         adjacency = self._build_adjacency()
         self.register_buffer("adj_norm", self._normalize_adjacency(adjacency))
 
+        temporal_dim = 31 if fault_node_injection else 32
         self.mlp_joint = nn.Sequential(
-            nn.LazyLinear(128), nn.ELU(), nn.Linear(128, 64), nn.ELU(), nn.Linear(64, 32)
+            nn.LazyLinear(128), nn.ELU(), nn.Linear(128, 64), nn.ELU(), nn.Linear(64, temporal_dim)
         )
         self.mlp_base = nn.Sequential(
-            nn.LazyLinear(128), nn.ELU(), nn.Linear(128, 64), nn.ELU(), nn.Linear(64, 32)
+            nn.LazyLinear(128), nn.ELU(), nn.Linear(128, 64), nn.ELU(), nn.Linear(64, temporal_dim)
         )
         # Shared node weights and a reflection-invariant adjacency make these
         # graph convolutions equivariant to the left/right node permutation.
         self.gcn1 = GCNLayer(32, gcn_hidden_dim)
         self.gcn2 = GCNLayer(gcn_hidden_dim, gcn_out_dim)
+        if num_gcn_layers not in (2, 3):
+            raise ValueError("num_gcn_layers must be 2 or 3.")
+        self.gcn3 = GCNLayer(gcn_out_dim, gcn_out_dim) if num_gcn_layers == 3 else None
 
     @staticmethod
     def _build_adjacency() -> torch.Tensor:
@@ -109,7 +234,7 @@ class EquivGCNTemporalEncoder(nn.Module):
         bases = self.mlp_base(bases)
         return joints, bases
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def project_nodes(self, x: torch.Tensor, fault_probs: torch.Tensor | None = None) -> torch.Tensor:
         # Python shape validation is only meaningful outside tracing.
         if not torch.jit.is_tracing() and (x.ndim != 3 or x.shape[-1] != 45):
             raise ValueError("Expected history shape (batch, history, 45).")
@@ -138,6 +263,12 @@ class EquivGCNTemporalEncoder(nn.Module):
             # Matched ablation: same topology and weights, raw physical coordinates.
             bases = torch.stack((base, base), dim=2)
         joints, bases = self._encode_temporal(joints, bases)
+        if self.fault_node_injection:
+            if fault_probs is None or fault_probs.shape[-1] != 12:
+                raise ValueError("Fault-node injection requires 12 joint probabilities.")
+            joint_fault_probs = fault_probs.index_select(1, self.joint_permutation).unsqueeze(-1)
+            joints = torch.cat((joints, joint_fault_probs), dim=-1)
+            bases = torch.cat((bases, bases.new_zeros(bases.shape[0], 2, 1)), dim=-1)
 
         graph = torch.stack(
             (
@@ -150,8 +281,15 @@ class EquivGCNTemporalEncoder(nn.Module):
             ),
             dim=1,
         )
+        return graph
+
+    def forward(self, x: torch.Tensor, fault_probs: torch.Tensor | None = None) -> torch.Tensor:
+        graph = self.project_nodes(x, fault_probs)
         hidden = F.elu(self.gcn1(graph, self.adj_norm))
-        return F.elu(self.gcn2(hidden, self.adj_norm))
+        hidden = F.elu(self.gcn2(hidden, self.adj_norm))
+        if self.gcn3 is not None:
+            hidden = F.elu(self.gcn3(hidden, self.adj_norm))
+        return hidden
 
 
 class HistoryMLPEncoder(nn.Module):
@@ -202,6 +340,9 @@ class FaultResidualTCN(nn.Module):
         self.register_buffer("left_joint_ids", torch.tensor(self._LEFT_JOINT_IDS, dtype=torch.long))
         self.register_buffer("right_joint_ids", torch.tensor(self._RIGHT_JOINT_IDS, dtype=torch.long))
         self.register_buffer("right_hip_ids", torch.tensor(self._RIGHT_HIP_IDS, dtype=torch.long))
+        self.register_buffer("mirror_joint_ids", torch.tensor([1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10]))
+        self.register_buffer("mirror_joint_sign", torch.tensor([-1.0] * 4 + [1.0] * 8))
+        self.register_buffer("mirror_base_sign", torch.tensor([-1.0, 1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0]))
 
         self.tcn = nn.Sequential(
             TemporalConvBlock(45, 2*hidden_dim, kernel_size=3, dilation=1),
@@ -226,6 +367,20 @@ class FaultResidualTCN(nn.Module):
         final_film_layer = self.film_head[-1]
         nn.init.zeros_(final_film_layer.weight)
         nn.init.zeros_(final_film_layer.bias)
+
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        # These fixed reflection maps were added after older EquivGCN checkpoints.
+        # Supply the current constants so strict loading still validates every
+        # learned parameter, while accepting checkpoints from either version.
+        for name in ("mirror_joint_ids", "mirror_joint_sign", "mirror_base_sign"):
+            key = prefix + name
+            if key not in state_dict:
+                state_dict[key] = getattr(self, name).detach().clone()
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
 
     def _symmetry_features(self, history: torch.Tensor) -> torch.Tensor:
         """Return pair means/differences and base features with shape [B, H, 45]."""
@@ -272,6 +427,23 @@ class FaultResidualTCN(nn.Module):
         gamma = self.film_scale * torch.tanh(raw_gamma)
         beta = self.film_scale * torch.tanh(raw_beta)
         return fault_logits, gamma, beta
+
+    def forward_symmetric(self, history: torch.Tensor) -> torch.Tensor:
+        """Fault logits that swap joint indices under left/right reflection."""
+        if self.num_fault_classes != 12:
+            raise ValueError("Symmetric fault logits require 12 joint classes.")
+        mirrored_history = torch.cat(
+            (
+                history[:, :, 0:12].index_select(2, self.mirror_joint_ids) * self.mirror_joint_sign,
+                history[:, :, 12:24].index_select(2, self.mirror_joint_ids) * self.mirror_joint_sign,
+                history[:, :, 24:36].index_select(2, self.mirror_joint_ids) * self.mirror_joint_sign,
+                history[:, :, 36:45] * self.mirror_base_sign,
+            ),
+            dim=-1,
+        )
+        logits, _, _ = self.forward(history)
+        mirrored_logits, _, _ = self.forward(mirrored_history)
+        return 0.5 * (logits + mirrored_logits.index_select(1, self.mirror_joint_ids))
 
 
 class FaultResidualMLP(nn.Module):
@@ -409,6 +581,7 @@ class EquivGCNActor(nn.Module):
         actor_hidden_dims: tuple[int, ...] | list[int] = (512, 256, 128),
         gcn_hidden_dim: int = 16,
         gcn_out_dim: int = 16,
+        num_gcn_layers: int = 2,
         tcn_hidden_dim: int = 16,
         fault_encoder_type: str = "tcn",
         use_film: bool = True,
@@ -419,6 +592,7 @@ class EquivGCNActor(nn.Module):
         graph_encoder_type: str = "equivariant_14",
         healthy_encoder_type: str = "graph",
         fault_mlp_hidden_dims: tuple[int, ...] | list[int] = (128, 64),
+        fault_node_injection: bool = False,
         setup: int = 1,
         **_: object,
     ) -> None:
@@ -439,6 +613,19 @@ class EquivGCNActor(nn.Module):
         self.use_fault_gate = use_fault_gate
         self.actor_latent_input = actor_latent_input
         self.supervise_fault = supervise_fault
+        self.fault_node_injection = fault_node_injection
+        if fault_node_injection and (
+            graph_encoder_type != "equivariant_14"
+            or healthy_encoder_type != "graph"
+            or fault_encoder_type != "tcn"
+            or actor_latent_input != "gcn"
+            or use_film
+            or not supervise_fault
+        ):
+            raise ValueError(
+                "Fault-node injection requires the equivariant graph, TCN fault encoder, "
+                "supervised fault logits, GCN-only actor latent, and no FiLM."
+            )
 
         if obs_normalization:
             self.obs_normalizer = EmpiricalNormalization(self.obs_dim)
@@ -470,6 +657,8 @@ class EquivGCNActor(nn.Module):
                 gcn_hidden_dim=gcn_hidden_dim,
                 gcn_out_dim=gcn_out_dim,
                 canonicalize_reflection=graph_reflection_equivariant,
+                num_gcn_layers=num_gcn_layers,
+                fault_node_injection=fault_node_injection,
             )
         elif graph_encoder_type == "standard_13":
             # Match the standard GCN's single-base topology and raw joint
@@ -545,9 +734,16 @@ class EquivGCNActor(nn.Module):
     ]:
         obs_policy = self.obs_normalizer(obs["policy"])
         obs_history = self.obs_hist_normalizer(obs["history"])
-        gcn_code = self.gcn_encoder(obs_history)
+        if self.fault_node_injection:
+            fault_logits = self.fault_residual_encoder.forward_symmetric(obs_history)
+            fault_probability = torch.sigmoid(fault_logits).detach()
+            gcn_code = self.gcn_encoder(obs_history, fault_probability)
+            gamma = fault_logits.new_zeros((fault_logits.shape[0], self.gcn_out_dim))
+            beta = gamma
+        else:
+            gcn_code = self.gcn_encoder(obs_history)
+            fault_logits, gamma, beta = self.fault_residual_encoder(obs_history)
         gcn_latent = gcn_code.mean(dim=1)
-        fault_logits, gamma, beta = self.fault_residual_encoder(obs_history)
         # fault_probability = torch.sigmoid(fault_logits).detach()
         pos_weight = fault_logits.new_full(
                     (fault_logits.shape[-1],), 1.0
@@ -658,6 +854,7 @@ class _TorchEquivGCNActor(nn.Module):
         self.use_fault_gate = model.use_fault_gate
         self.actor_latent_input = model.actor_latent_input
         self.supervise_fault = model.supervise_fault
+        self.fault_node_injection = model.fault_node_injection
         self.obs_dim = model.obs_dim
         self.obs_hist_length = model.obs_hist_length
         if model.distribution is not None:
@@ -688,8 +885,15 @@ class _TorchEquivGCNActor(nn.Module):
         obs = self.obs_normalizer(obs)
         obs_history = self.obs_hist_normalizer(obs_history)
 
-        gcn_latent = self.gcn_encoder(obs_history).mean(dim=1)
-        fault_logits, gamma, beta = self.fault_residual_encoder(obs_history)
+        if self.fault_node_injection:
+            fault_logits = self.fault_residual_encoder.forward_symmetric(obs_history)
+            fault_probability = torch.sigmoid(fault_logits)
+            gcn_latent = self.gcn_encoder(obs_history, fault_probability).mean(dim=1)
+            gamma = fault_logits.new_zeros((fault_logits.shape[0], 1))
+            beta = gamma
+        else:
+            gcn_latent = self.gcn_encoder(obs_history).mean(dim=1)
+            fault_logits, gamma, beta = self.fault_residual_encoder(obs_history)
         fault_probability = torch.sigmoid(fault_logits)
         fault_vector = fault_probability if self.supervise_fault else fault_logits
         fault_gate = (

@@ -81,3 +81,5 @@ tests/
 /*.ipynb
 /*.npy
 /*.npz
+/checks
+/docs
