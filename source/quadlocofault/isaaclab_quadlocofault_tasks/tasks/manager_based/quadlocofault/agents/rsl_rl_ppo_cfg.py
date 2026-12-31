@@ -180,6 +180,98 @@ class UnitreeGo2RoughPPOV12EGALDeepFaultSidePooledRunnerCfg(UnitreeGo2RoughPPOV1
 
 
 @configclass
+class UnitreeGo2RoughPPOV12EGALDeepFaultSidePooledFrontRearEdgeRunnerCfg(UnitreeGo2RoughPPOV12EGALDeepFaultSidePooledRunnerCfg):
+    """EGAL SP with front/rear-typed base-hip edges in all six GCN layers."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.actor.class_name = "EGALDeepFaultSidePooledFrontRearEdgeActor"
+        self.experiment_name = "v12/egal_sp_front_rear_edges"
+
+
+@configclass
+class UnitreeGo2RoughPPOV12EGALSidePooledMSCriticRunnerCfg(UnitreeGo2RoughPPOV12EGALDeepFaultSidePooledRunnerCfg):
+    """Side-pooled EGAL actor unchanged; MS-PPO v2 reflection-invariant privileged graph critic."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.critic.class_name = "MSPPOV2Critic"
+        self.critic.hidden_dims = [192, 96]
+        self.experiment_name = "v12/egal_sp_ms_critic"
+
+
+@configclass
+class UnitreeGo2RoughPPOV12EGALSidePooledOrbitMSCriticRunnerCfg(UnitreeGo2RoughPPOV12EGALSidePooledMSCriticRunnerCfg):
+    """Side-pooled EGAL with orbit-shared (front/rear-distinct) joint encoders and fault heads, plus MS-PPO v2 critic."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.actor.class_name = "EGALDeepFaultSidePooledOrbitActor"
+        self.experiment_name = "v12/egal_sp_orbit_ms_critic"
+
+
+@configclass
+class UnitreeGo2RoughPPOV12MSPPORunnerCfg(UnitreeGo2RoughPPOV12EGALDeepFaultSidePooledRunnerCfg):
+    """MS-PPO-style architecture on the proposed EGAL comparison setup."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.actor.class_name = "MSPPOActor"
+        self.actor.distribution_cfg.class_name = "GaussianDistribution"
+        self.critic.class_name = "MSPPOInvariantCritic"
+        self.critic.hidden_dims = [352, 176]
+        self.algorithm.class_name = "PPOGo2MS"
+        self.experiment_name = "v12/msppo_faithful_vs_deep_fault_side_pooled"
+
+
+@configclass
+class UnitreeGo2RoughPPOV12MSPPOV2RunnerCfg(UnitreeGo2RoughPPOV12MSPPORunnerCfg):
+    """MS-PPO with orbit-typed encoders/decoders and a privileged orbit-graph critic."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.actor.class_name = "MSPPOV2Actor"
+        self.critic.class_name = "MSPPOV2Critic"
+        self.critic.hidden_dims = [192, 96]
+        self.experiment_name = "v12/msppo_v2"
+
+
+@configclass
+class UnitreeGo2RoughPPOV12MSPPOV3RunnerCfg(UnitreeGo2RoughPPOV12MSPPOV2RunnerCfg):
+    """MS-PPO v2 actor with EGAL side-pooled's non-equivariant 512-256-128 MLP critic."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.critic.class_name = "MLPModel"
+        self.critic.hidden_dims = [512, 256, 128]
+        self.experiment_name = "v12/msppo_v3"
+
+
+@configclass
+class UnitreeGo2RoughPPOV12MSPPOV4RunnerCfg(UnitreeGo2RoughPPOV12MSPPOV2RunnerCfg):
+    """MS-PPO v2 with one joint encoder shared by all 12 joints (EGAL-style); v2 critic unchanged."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.actor.class_name = "MSPPOV4Actor"
+        self.experiment_name = "v12/msppo_v4"
+
+
+@configclass
+class UnitreeGo2RoughPPOV12MSPPOV5RunnerCfg(UnitreeGo2RoughPPOV12MSPPOV2RunnerCfg):
+    """MS-PPO v2 with an EGAL-style supervised fault module (2 graph layers, fault, 2 graph layers).
+
+    Uses EGAL's PPO with the focal fault-classification loss; v2 critic unchanged.
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.actor.class_name = "MSPPOV5Actor"
+        self.algorithm.class_name = "PPOEquivGCN"
+        self.experiment_name = "v12/msppo_v5"
+
+
+@configclass
 class UnitreeGo2RoughPPOV12EGALDeepFaultIndependentJointRunnerCfg(UnitreeGo2RoughPPOV12EGALDeepFaultRunnerCfg):
     """V12 deep fault module with 12 untied, reflection-averaged 32-128-64-1 actors."""
 

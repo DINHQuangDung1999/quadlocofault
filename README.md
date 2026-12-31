@@ -1,5 +1,8 @@
 # Template for Isaac Lab Projects
 
+> **Released checkpoints:** EGAL SP with front/rear-typed edges (training seeds 1-3), with reference results and a
+> one-command evaluation, are in [`checkpoints/v12_egal_sp_front_rear_edges/`](checkpoints/v12_egal_sp_front_rear_edges/README.md).
+
 ## Overview
 
 This project/repository serves as a template for building projects or extensions based on Isaac Lab.

@@ -224,7 +224,7 @@ class FTNetActor(nn.Module):
 
     def as_onnx(self, verbose: bool) -> nn.Module:
         """Return a version of the model compatible with ONNX export."""
-        return _OnnxMLPActor(self, verbose)
+        return _OnnxFTNetActor(self)
 
     def update_normalization(self, obs: TensorDict) -> None:
         """Update observation-normalization statistics from a batch of observations."""
@@ -264,6 +264,26 @@ class _TorchFTNetActor(nn.Module):
     def reset(self) -> None:
         """Reset recurrent export state (no-op for CNN exports)."""
         pass
+
+
+class _OnnxFTNetActor(_TorchFTNetActor):
+    """ONNX wrapper for the same deterministic path as TorchScript."""
+
+    def __init__(self, model: FTNetActor) -> None:
+        super().__init__(model)
+        self.obs_dim = model.obs_dim
+        self.obs_hist_length = model.obs_hist_length
+
+    def get_dummy_inputs(self) -> tuple[torch.Tensor, torch.Tensor]:
+        return (torch.zeros(1, self.obs_dim), torch.zeros(1, self.obs_hist_length, self.obs_dim))
+
+    @property
+    def input_names(self) -> list[str]:
+        return ["obs", "obs_hist"]
+
+    @property
+    def output_names(self) -> list[str]:
+        return ["actions"]
 
 
 class _OnnxMLPActor(nn.Module):

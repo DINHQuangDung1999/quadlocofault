@@ -43,6 +43,8 @@ Run archived launchers from the repository root, for example `bash archive/ablat
 | [`run_v12_egal_side_pooled_train_eval.sh`](bash/run_v12_egal_side_pooled_train_eval.sh) | Train and evaluate the earlier shallow side-pooled V12 variant. |
 | [`run_v12_motor_deficit_ftnet_train_eval.sh`](bash/run_v12_motor_deficit_ftnet_train_eval.sh) | Train and evaluate motor-deficit EGAL and FT-Net variants. |
 | [`run_v12_no_fault_six_gcn_fresh_train_eval.sh`](bash/run_v12_no_fault_six_gcn_fresh_train_eval.sh) | Train and evaluate fresh V12 six-GCN policy without fault supervision. |
+| [`run_v12_stairs_up_calf_probes.sh`](bash/run_v12_stairs_up_calf_probes.sh) | Stairs-up calf-fault probes for seed-1 models: follow-camera videos (`video`), head/thigh/calf contact and touchdown rates (`contacts`), or per-step fault-probability and action traces with a stuck-vs-moving summary (`trace`). |
+| [`run_v12_train_eval_seeds.sh`](bash/run_v12_train_eval_seeds.sh) | Train one task on several training seeds in parallel, then run the standard V12 evaluation on each. Used for the 3-training-seed EGAL SP, EGAL front/rear-edge, MS-PPO v2 and MS-PPO v4 comparison; the header lists the exact arguments. |
 | [`run_v84_equivgcn_fault_latent_compare.sh`](bash/run_v84_equivgcn_fault_latent_compare.sh) | Collect V8.4 fault-latent comparison data. |
 | [`schedule_v11_egal_ablation_eval.sh`](bash/schedule_v11_egal_ablation_eval.sh) | Schedule V11 ablation evaluations across fault and terrain strata. |
 | [`schedule_v11_egal_flattened_tcn_deep_fault_eval.sh`](bash/schedule_v11_egal_flattened_tcn_deep_fault_eval.sh) | Schedule matched flattened-TCN and deep-fault V11 evaluations. |
@@ -75,8 +77,10 @@ Run with `python archive/ablations/plots/<script>.py`, supplying the script’s 
 | [`plot_v12_egal_ablation_average_success.py`](plots/plot_v12_egal_ablation_average_success.py) | Average V12 Success across matched fault, terrain, and seed strata. |
 | [`plot_v12_egal_deep_fault_velocity.py`](plots/plot_v12_egal_deep_fault_velocity.py) | Plot flat-ground velocity and fault predictions from a v12 EGAL trace. |
 | [`plot_v12_five_model_strata_slide.py`](plots/plot_v12_five_model_strata_slide.py) | Plot matched V12 distance-success strata for the five comparison models. |
+| [`plot_v12_flat_gcn4_tsne.py`](plots/plot_v12_flat_gcn4_tsne.py) | Plot FlatGCN4 faulted-node, flattened-graph, and actor-input t-SNE at complete and partial failure. |
 | [`plot_v12_side_pooled_3stage_tsne.py`](plots/plot_v12_side_pooled_3stage_tsne.py) | Show three successive side-pooled graph representations, ending at 64D. |
 | [`plot_v12_side_pooled_pipeline_tsne.py`](plots/plot_v12_side_pooled_pipeline_tsne.py) | Show the side-pooled actor representation at four successive stages. |
+| [`plot_v12_sp_ms_critic_tsne.py`](plots/plot_v12_sp_ms_critic_tsne.py) | Compare the final 64D side-pooled latent of EGAL SP, ablation A (MS critic) and ablation B (orbit encoders + MS critic), with 5-NN joint accuracy and front/rear confusion. |
 
 ## Current comparison runs
 

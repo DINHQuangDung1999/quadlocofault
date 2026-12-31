@@ -134,7 +134,7 @@ class StagedFaultGraphActor(EquivGCNActor):
             self.distribution.init_mlp_weights(self.actor_mlp)
 
         self.register_buffer("joint_nodes", torch.tensor(StagedFaultGraphEncoder._JOINT_NODES))
-        self.register_buffer("mirror_graph_nodes", torch.tensor(list(range(7, 14)) + list(range(7))))
+        self.register_buffer("mirror_graph_nodes", torch.tensor(list(range(7, 14)) + list(range(7))), persistent=False)
         self.register_buffer(
             "inverse_joint_permutation", self.gcn_encoder.inverse_joint_permutation.clone()
         )

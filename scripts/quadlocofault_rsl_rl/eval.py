@@ -151,7 +151,27 @@ parser.add_argument(
 parser.add_argument(
     "--video",
     action="store_true",
-    help="Record each flat-protocol worker to <output_dir>/videos.",
+    help=(
+        "Record each worker to <output_dir>/videos. In the rough protocol the "
+        "camera follows environment 0 for the full rough duration."
+    ),
+)
+parser.add_argument(
+    "--contact_stats",
+    action="store_true",
+    help=(
+        "Rough protocol: add head/thigh/calf contact fractions (force > 1 N) and "
+        "front/rear touchdowns per foot per second to each result row."
+    ),
+)
+parser.add_argument(
+    "--rollout_trace",
+    action="store_true",
+    help=(
+        "Rough protocol: save per-step fault probabilities, forward progress, "
+        "actions, touchdowns, foot contact and active flags to "
+        "<output_dir>/trace_alpha<a>_seed<s>.pt. Implies --contact_stats."
+    ),
 )
 parser.add_argument(
     "--debug_fault_vis",
@@ -518,8 +538,10 @@ def _run_parent() -> int:
         raise ValueError(
             "--batch_fault_joints currently supports --protocol rough or latent only."
         )
-    if args_cli.video and args_cli.protocol != "flat":
-        raise ValueError("--video currently supports --protocol flat only.")
+    if args_cli.video and args_cli.protocol not in ("flat", "rough"):
+        raise ValueError("--video supports --protocol flat or rough only.")
+    if (args_cli.contact_stats or args_cli.rollout_trace) and args_cli.protocol != "rough":
+        raise ValueError("--contact_stats and --rollout_trace require --protocol rough.")
     if any(step < 0 for step in _latent_collect_steps()):
         raise ValueError("Latent collection steps must be non-negative.")
     if args_cli.protocol == "latent" and any(
@@ -895,7 +917,7 @@ def _run_worker() -> int:
         else:
             policy_module.reset(dones)
 
-    def evaluate_rough(env, policy, policy_module) -> dict:
+    def evaluate_rough(env, policy, policy_module, actor=None) -> dict:
         base_env = env.unwrapped
         dt = base_env.step_dt
         max_steps = round(args_cli.rough_duration / dt)
@@ -924,6 +946,9 @@ def _run_worker() -> int:
             env.num_envs, dtype=torch.long, device=base_env.device
         )
         robot = base_env.scene["robot"]
+        hip_ids = [index for index, name in enumerate(robot.joint_names) if name.endswith("_hip_joint")]
+        if len(hip_ids) != 4:
+            raise ValueError(f"Expected four hip joints, found {len(hip_ids)}: {robot.joint_names}")
         initial_xy = robot.data.root_pos_w[:, :2].clone()
         initial_heading = robot.data.heading_w.clone()
         initial_forward_xy = torch.stack(
@@ -934,9 +959,30 @@ def _run_worker() -> int:
         )
         abs_vx_error_sum = torch.zeros(env.num_envs, device=base_env.device)
         abs_xy_error_sum = torch.zeros(env.num_envs, device=base_env.device)
+        abs_joint_target_error_sum = torch.zeros(env.num_envs, device=base_env.device)
+        abs_hip_default_error_sum = torch.zeros(env.num_envs, device=base_env.device)
+        base_height_sum = torch.zeros(env.num_envs, device=base_env.device)
         ate_sample_count = torch.zeros(
             env.num_envs, dtype=torch.long, device=base_env.device
         )
+        contact_stats = args_cli.contact_stats or args_cli.rollout_trace
+        if contact_stats:
+            contact_sensor = base_env.scene["contact_forces"]
+            contact_groups = {
+                group: contact_sensor.find_bodies(pattern)[0]
+                for group, pattern in (("head", "Head.*"), ("thigh", ".*_thigh"), ("calf", ".*_calf"))
+            }
+            contact_steps = {
+                group: torch.zeros(env.num_envs, device=base_env.device) for group in contact_groups
+            }
+            feet = {
+                "front": contact_sensor.find_bodies(["FL_foot", "FR_foot"], preserve_order=True)[0],
+                "rear": contact_sensor.find_bodies(["RL_foot", "RR_foot"], preserve_order=True)[0],
+            }
+            all_feet = feet["front"] + feet["rear"]
+            touchdowns = {key: torch.zeros(env.num_envs, device=base_env.device) for key in feet}
+            active_steps = torch.zeros(env.num_envs, device=base_env.device)
+        trace = {key: [] for key in ("prob", "progress", "touchdown", "action", "active", "foot_contact")}
         obs = env.get_observations()
         with torch.inference_mode():
             for step in range(max_steps):
@@ -950,10 +996,37 @@ def _run_worker() -> int:
                     forward_progress[active_before_step],
                 )
 
+                if args_cli.video:
+                    x, y, z = robot.data.root_pos_w[0].detach().cpu().tolist()
+                    base_env.sim.set_camera_view(eye=(x - 1.2, y - 2.2, z + 1.0), target=(x, y, z))
+                if args_cli.rollout_trace:
+                    # Fault probabilities from the actor's own encoder, on the
+                    # observation the policy is about to act on.
+                    if actor is not None and hasattr(actor, "gcn_encoder"):
+                        _, fault_logits = actor.gcn_encoder(actor.obs_hist_normalizer(obs["history"]))
+                        trace["prob"].append(torch.sigmoid(fault_logits[:, :12]).half().cpu())
+                    trace["progress"].append(forward_progress.half().cpu())
+                    trace["active"].append(active_before_step.cpu())
+
                 outputs = policy(obs)
                 actions = outputs[0] if isinstance(outputs, tuple) else outputs
                 obs, _, dones, _ = env.step(actions)
                 dones = dones.bool()
+                if contact_stats:
+                    active = active_before_step.float()
+                    active_steps += active
+                    first_contact = contact_sensor.compute_first_contact(base_env.step_dt)
+                    for key, ids in feet.items():
+                        touchdowns[key] += active * first_contact[:, ids].float().sum(dim=1)
+                    peak_force = contact_sensor.data.net_forces_w_history.norm(dim=-1).amax(dim=1)
+                    for group, ids in contact_groups.items():
+                        contact_steps[group] += active * (peak_force[:, ids] > 1.0).any(dim=1).float()
+                    if args_cli.rollout_trace:
+                        trace["action"].append(actions.half().cpu())
+                        trace["touchdown"].append(first_contact[:, all_feet].cpu())
+                        trace["foot_contact"].append(
+                            (contact_sensor.data.current_contact_time[:, all_feet] > 0).cpu()
+                        )
                 # A time-out at the requested horizon is censoring, not a
                 # locomotion failure. Only physical termination ends lifetime.
                 terminated = base_env.reset_terminated.bool()
@@ -966,7 +1039,7 @@ def _run_worker() -> int:
                 valid_ate = active_before_step & ~terminated & ~timed_out
                 if valid_ate.any():
                     command = base_env.command_manager.get_command("base_velocity")
-                    measured_xy = base_env.scene["robot"].data.root_lin_vel_b[:, :2]
+                    measured_xy = robot.data.root_lin_vel_b[:, :2]
                     velocity_error = command[:, :2] - measured_xy
                     abs_vx_error_sum[valid_ate] += torch.abs(
                         velocity_error[valid_ate, 0]
@@ -974,6 +1047,15 @@ def _run_worker() -> int:
                     abs_xy_error_sum[valid_ate] += torch.linalg.vector_norm(
                         velocity_error[valid_ate], dim=1
                     )
+                    joint_target = base_env.action_manager.get_term("joint_pos").processed_actions
+                    abs_joint_target_error_sum[valid_ate] += torch.abs(
+                        robot.data.joint_pos[valid_ate] - joint_target[valid_ate]
+                    ).mean(dim=1)
+                    abs_hip_default_error_sum[valid_ate] += torch.abs(
+                        robot.data.joint_pos[valid_ate][:, hip_ids]
+                        - robot.data.default_joint_pos[valid_ate][:, hip_ids]
+                    ).mean(dim=1)
+                    base_height_sum[valid_ate] += robot.data.root_pos_w[valid_ate, 2]
                     ate_sample_count[valid_ate] += 1
 
                 # Reaching the target on a step that ends in termination does
@@ -996,6 +1078,37 @@ def _run_worker() -> int:
                 reset_policy(policy, policy_module, dones)
                 if finished.all():
                     break
+
+        if args_cli.rollout_trace:
+            trace_path = (
+                Path(args_cli.output_dir).expanduser().resolve()
+                / f"trace_alpha{args_cli.fault_coef:.1f}_seed{args_cli.seed}.pt"
+            )
+            trace_path.parent.mkdir(parents=True, exist_ok=True)
+            torch.save(
+                {key: torch.stack(values) for key, values in trace.items() if values}
+                | {"dt": dt, "fault_joints": list(args_cli.worker_fault_joints or [args_cli.fault_joint])},
+                trace_path,
+            )
+            print(f"[INFO] Saved rollout trace to {trace_path}.")
+
+        def contact_columns(group_mask: torch.Tensor) -> dict:
+            steps = active_steps[group_mask].sum().clamp(min=1)
+            columns = {
+                f"{group}_contact_time_frac": float((contact_steps[group][group_mask].sum() / steps).item())
+                for group in contact_groups
+            }
+            columns |= {
+                f"{key}_touchdowns_per_foot_s": float(
+                    (touchdowns[key][group_mask].sum() / (2 * steps * base_env.step_dt)).item()
+                )
+                for key in touchdowns
+            }
+            columns |= {
+                f"{group}_contact_robot_frac": float((contact_steps[group][group_mask] > 0).float().mean().item())
+                for group in contact_groups
+            }
+            return columns
 
         def result_for_group(group_mask: torch.Tensor, fault_joint: str | None) -> dict:
             group_ate_samples = int(ate_sample_count[group_mask].sum().item())
@@ -1039,12 +1152,22 @@ def _run_worker() -> int:
                 "ate_xy_mps": float(
                     (group_abs_xy_error / max(group_ate_samples, 1)).item()
                 ),
+                "joint_target_mae_rad": float(
+                    (abs_joint_target_error_sum[group_mask].sum() / max(group_ate_samples, 1)).item()
+                ),
+                "hip_default_mae_rad": float(
+                    (abs_hip_default_error_sum[group_mask].sum() / max(group_ate_samples, 1)).item()
+                ),
+                "mean_base_height_m": float(
+                    (base_height_sum[group_mask].sum() / max(group_ate_samples, 1)).item()
+                ),
                 "num_ate_samples": group_ate_samples,
                 "mean_locomotion_time_s": float(lifetime[group_mask].mean().item()),
                 "std_locomotion_time_s": float(
                     lifetime[group_mask].std(unbiased=False).item()
                 ),
                 "median_locomotion_time_s": float(lifetime[group_mask].median().item()),
+                **(contact_columns(group_mask) if contact_stats else {}),
                 "min_locomotion_time_s": float(lifetime[group_mask].min().item()),
                 "survival_to_horizon": float((~finished[group_mask]).float().mean().item()),
                 "timeout_rate": float((~finished[group_mask]).float().mean().item()),
@@ -1388,13 +1511,15 @@ def _run_worker() -> int:
                     )
                     if deficit_logits is not None:
                         snapshots[-1]["motor_deficit_logits"] = deficit_logits.detach().float().cpu()
-                    if getattr(actor, "actor_head_type", None) in ("pooled_sym", "side_pooled_sym"):
+                    if getattr(actor, "actor_head_type", None) in ("pooled_sym", "side_pooled_sym", "flattened_sym"):
                         # Exact direct-branch input to the action MLP.
                         policy_observation = actor.obs_normalizer(obs["policy"])
                         snapshots[-1]["policy_observation"] = (
                             policy_observation.detach().float().cpu()
                         )
-                        if actor.actor_head_type == "side_pooled_sym":
+                        if actor.actor_head_type == "flattened_sym":
+                            graph_input = graph.flatten(1)
+                        elif actor.actor_head_type == "side_pooled_sym":
                             graph_input = torch.cat(
                                 (graph[:, :7].mean(dim=1), graph[:, 7:].mean(dim=1)), dim=-1
                             )
@@ -1558,7 +1683,8 @@ def _run_worker() -> int:
         if args_cli.video:
             video_folder = Path(args_cli.output_dir).expanduser().resolve() / "videos"
             video_folder.mkdir(parents=True, exist_ok=True)
-            video_length = round(args_cli.flat_duration / env.unwrapped.step_dt)
+            duration = args_cli.rough_duration if args_cli.protocol == "rough" else args_cli.flat_duration
+            video_length = round(duration / env.unwrapped.step_dt)
             joint_label = args_cli.fault_joint or "random_joint"
             video_name = (
                 f"{args_cli.model.lower()}_{joint_label}_"
@@ -1577,7 +1703,7 @@ def _run_worker() -> int:
         runner, policy, policy_module = create_runner(env, agent_cfg)
         try:
             if args_cli.protocol == "rough":
-                result = evaluate_rough(env, policy, policy_module)
+                result = evaluate_rough(env, policy, policy_module, runner.alg.actor)
             elif args_cli.protocol == "flat":
                 result = evaluate_flat(env, policy, policy_module)
             else:

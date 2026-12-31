@@ -1,0 +1,77 @@
+seed: 3
+device: cuda:0
+num_steps_per_env: 24
+max_iterations: 4000
+empirical_normalization: {}
+obs_groups: {}
+clip_actions: null
+check_for_nan: true
+save_interval: 100
+experiment_name: v12/egal_sp_front_rear_edges
+run_name: v12_egal_sp_front_rear_edges_4000_seed3
+logger: tensorboard
+neptune_project: isaaclab
+wandb_project: isaaclab
+resume: false
+load_run: .*
+load_checkpoint: model_.*.pt
+class_name: OnPolicyRunner
+actor:
+  class_name: EGALDeepFaultSidePooledFrontRearEdgeActor
+  actor_hidden_dims:
+  - 512
+  - 256
+  - 128
+  activation: elu
+  obs_normalization: false
+  graph_reflection_equivariant: true
+  use_global_attention: false
+  fault_selected_swap: false
+  fault_swap_threshold: 0.5
+  graph_encoder_type: equivariant_14
+  healthy_encoder_type: graph
+  use_film: false
+  use_fault_gate: false
+  actor_latent_input: gcn
+  supervise_fault: true
+  fault_encoder_type: graph_staged
+  fault_node_injection: true
+  fault_mlp_hidden_dims: !!python/tuple
+  - 128
+  - 64
+  film_scale: 0.5
+  distribution_cfg:
+    class_name: models.egal_actor.MirroredGaussianDistribution
+    init_std: 1.0
+    std_type: log
+critic:
+  class_name: MLPModel
+  hidden_dims:
+  - 512
+  - 256
+  - 128
+  activation: elu
+  obs_normalization: false
+  distribution_cfg: null
+algorithm:
+  class_name: PPOEquivGCN
+  num_learning_epochs: 5
+  num_mini_batches: 4
+  learning_rate: 0.0003
+  schedule: fixed
+  gamma: 0.99
+  lam: 0.95
+  entropy_coef: 0.01
+  desired_kl: 0.01
+  max_grad_norm: 1.0
+  optimizer: adam
+  value_loss_coef: 1.0
+  use_clipped_value_loss: true
+  clip_param: 0.2
+  normalize_advantage_per_mini_batch: false
+  share_cnn_encoders: false
+  rnd_cfg: null
+  symmetry_cfg: null
+  fault_focal_gamma: 2.0
+  fault_focal_alpha: 0.5
+policy: {}

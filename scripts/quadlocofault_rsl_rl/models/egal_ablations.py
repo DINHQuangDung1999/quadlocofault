@@ -449,3 +449,106 @@ class StagedFaultGraphPreGraphTCNActor(StagedFaultGraphPooledActor):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.gcn_encoder = PreGraphTCNStagedGraphEncoder()
+
+
+class OrbitwiseMLP(nn.Module):
+    """Per-node MLPs shared only within each sagittal joint orbit (MS-PPO weight sharing).
+
+    Input and output use EGAL graph-joint order: indices 0-5 are the left legs
+    (FL hip/thigh/calf, RL hip/thigh/calf) and 6-11 their right mirror images.
+    Joint ``p`` and ``p + 6`` share weights; front and rear joints never do.
+    """
+
+    def __init__(self, input_dim: int, hidden_dims: tuple[int, ...], output_dim: int) -> None:
+        super().__init__()
+        dims = (input_dim, *hidden_dims)
+        mlps = []
+        for _ in range(6):
+            layers: list[nn.Module] = []
+            for in_dim, out_dim in zip(dims[:-1], dims[1:]):
+                layers += [nn.Linear(in_dim, out_dim), nn.ELU()]
+            layers.append(nn.Linear(dims[-1], output_dim))
+            mlps.append(nn.Sequential(*layers))
+        self.mlps = nn.ModuleList(mlps)
+        self.register_buffer("orbit_pairs", torch.tensor([[p, p + 6] for p in range(6)]), persistent=False)
+        # Concatenating [left_0..left_5, right_0..right_5] restores graph-joint order.
+        self.register_buffer("restore_order", torch.tensor([2 * p for p in range(6)] + [2 * p + 1 for p in range(6)]), persistent=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        outputs = []
+        for index, mlp in enumerate(self.mlps):
+            outputs.append(mlp(x.index_select(1, self.orbit_pairs[index])))
+        return torch.cat(outputs, dim=1).index_select(1, self.restore_order)
+
+
+class EGALDeepFaultOrbitEncoder(EGALDeepFaultEncoder):
+    """EGAL deep-fault encoder with front/rear-distinct joint encoders and fault heads."""
+
+    def __init__(self, history_length: int) -> None:
+        super().__init__()
+        self.mlp_joint = OrbitwiseMLP(3 * history_length, (128, 64), 32)
+        self.fault_head = OrbitwiseMLP(32, (64, 64), 1)
+
+
+class EGALDeepFaultSidePooledOrbitActor(EGALDeepFaultSidePooledActor):
+    """Side-pooled EGAL whose joint encoders and fault heads are shared only left/right."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.gcn_encoder = EGALDeepFaultOrbitEncoder(int(self.obs_hist_length))
+
+
+class FrontRearEdgeGCNLayer(nn.Module):
+    """Kipf GCN layer with separate weights for base-front-hip and base-rear-hip edges.
+
+    The normalized adjacency is split into three relations that sum to the
+    original matrix: (0) self loops, base-base and leg-chain edges, (1)
+    base<->front-hip edges and (2) base<->rear-hip edges. Each relation has its
+    own weight. Left/right reflection maps front edges to front edges, so the
+    layer stays reflection-equivariant, but front and rear legs are no longer
+    interchangeable.
+    """
+
+    # Node layout: 0 base, 1-3 FL, 4-6 RL, 7 reflected base, 8-10 FR, 11-13 RR.
+    _FRONT_EDGES = ((0, 1), (7, 8))
+    _REAR_EDGES = ((0, 4), (7, 11))
+
+    def __init__(self, in_dim: int, out_dim: int) -> None:
+        super().__init__()
+        masks = torch.zeros(3, 14, 14)
+        masks[0] = 1.0
+        for relation, edges in ((1, self._FRONT_EDGES), (2, self._REAR_EDGES)):
+            for source, target in edges:
+                for i, j in ((source, target), (target, source)):
+                    masks[relation, i, j] = 1.0
+                    masks[0, i, j] = 0.0
+        self.register_buffer("relation_masks", masks)
+        bound = in_dim ** -0.5
+        self.weight = nn.Parameter(torch.empty(3, in_dim, out_dim).uniform_(-bound, bound))
+        self.bias = nn.Parameter(torch.empty(out_dim).uniform_(-bound, bound))
+
+    def forward(self, x_nodes: torch.Tensor, adj_norm: torch.Tensor) -> torch.Tensor:
+        relation_adj = self.relation_masks * adj_norm.unsqueeze(0)
+        messages = torch.einsum("rij,bjd->rbid", relation_adj, x_nodes)
+        return torch.einsum("rbid,rdo->bio", messages, self.weight) + self.bias
+
+
+class EGALDeepFaultFrontRearEdgeEncoder(EGALDeepFaultEncoder):
+    """EGAL deep-fault encoder whose six GCN layers type base-hip edges as front or rear."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gcn1 = FrontRearEdgeGCNLayer(32, 32)
+        self.fault_gcn2 = FrontRearEdgeGCNLayer(32, 32)
+        self.fault_gcn3 = FrontRearEdgeGCNLayer(32, 32)
+        self.gcn2 = FrontRearEdgeGCNLayer(32, 32)
+        self.gcn3 = FrontRearEdgeGCNLayer(32, 32)
+        self.gcn4 = FrontRearEdgeGCNLayer(32, 32)
+
+
+class EGALDeepFaultSidePooledFrontRearEdgeActor(EGALDeepFaultSidePooledActor):
+    """EGAL SP with front/rear-typed base-hip edges; everything else unchanged."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.gcn_encoder = EGALDeepFaultFrontRearEdgeEncoder()

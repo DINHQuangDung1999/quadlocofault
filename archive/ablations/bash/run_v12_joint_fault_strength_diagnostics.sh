@@ -31,5 +31,5 @@ for coefficient in 0.0 0.1 0.3 0.9; do
         --num_envs 60 --latent_collect_step 200 --fault_time 3.0 \
         --output_dir "$diagnostic_dir" >> "$log" 2>&1
 done
-"$python_bin" scripts/summarize_v12_joint_fault_strength.py \
+"$python_bin" archive/offline/python/summarize_v12_joint_fault_strength.py \
     --output_dir "$diagnostic_dir" >> "$log" 2>&1

@@ -43,7 +43,7 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     args = parser.parse_args()
     plt.rcParams.update({"font.family": "serif", "font.serif": ["Tinos"],
-                         "font.size": 13, "pdf.fonttype": 42})
+                         "font.size": 13, "pdf.fonttype": 42, "ps.fonttype": 42})
     output = args.output_dir.resolve()
     output.mkdir(parents=True, exist_ok=True)
 

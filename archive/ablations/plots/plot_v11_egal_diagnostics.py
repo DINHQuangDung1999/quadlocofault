@@ -9,6 +9,7 @@ from sklearn.manifold import TSNE
 
 
 def main() -> None:
+    plt.rcParams.update({"pdf.fonttype": 42, "ps.fonttype": 42})
     parser = argparse.ArgumentParser()
     parser.add_argument("--output_dir", type=Path, required=True)
     args = parser.parse_args()

@@ -7,7 +7,7 @@
 
 import copy
 from isaaclab.utils import configclass
-from isaaclab.managers import ObservationTermCfg as ObsTerm, ObservationGroupCfg as ObsGroup, SceneEntityCfg
+from isaaclab.managers import ObservationTermCfg as ObsTerm, ObservationGroupCfg as ObsGroup, RewardTermCfg as RewTerm, SceneEntityCfg
 import isaaclab_quadlocofault.mdp as mdp
 from isaaclab_quadlocofault.terrains import ROUGH_TERRAINS_CFG
 from ..velocity_env_cfg import LocomotionVelocityRoughEnvCfg, ObservationsCfg, BenchmarkV8RewardsCfg, BenchmarkV11BilateralFaultFootVHIPLeftL2Height2Link1RewardsCfg
@@ -164,6 +164,41 @@ class UnitreeGo2RoughEGALV12BaselineEnvCfg(UnitreeGo2RoughEquivGCNV11BilateralFa
             severe_fault_prob=0.3,
             failure_coef_severe=0.1,
             failure_coef_moderate=1.0,
+        )
+
+
+@configclass
+class UnitreeGo2RoughEGALV12UprightEnvCfg(UnitreeGo2RoughEGALV12BaselineEnvCfg):
+    """V12 baseline with a flat-base penalty strong enough to compete with tracking.
+
+    At weight -1 a 7 deg post-fault roll costs ~0.02/s against ~1/s of tracking
+    reward, so the baseline policy leans away from hip and calf faults freely.
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.rewards.flat_orientation_l2.weight = -10.0
+
+
+@configclass
+class UnitreeGo2RoughEGALV12UprightFineTrackEnvCfg(UnitreeGo2RoughEGALV12UprightEnvCfg):
+    """Upright V12 plus narrow tracking kernels against steady post-fault drift.
+
+    The std-0.5 kernels charge only ~6% for a 0.12 rad/s yaw bias. The original
+    terms stay unchanged because the terrain curriculum thresholds their sum.
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.rewards.track_lin_vel_xy_fine = RewTerm(
+            func=mdp.track_lin_vel_xy_exp,
+            weight=0.5,
+            params={"command_name": "base_velocity", "std": 0.25},
+        )
+        self.rewards.track_ang_vel_z_fine = RewTerm(
+            func=mdp.track_ang_vel_z_exp,
+            weight=0.5,
+            params={"command_name": "base_velocity", "std": 0.25},
         )
 
 

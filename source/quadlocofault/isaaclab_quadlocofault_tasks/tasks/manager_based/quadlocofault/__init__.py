@@ -65,6 +65,55 @@ _register(
 )
 
 _register(
+    task_id="MSPPO-V12-MixedTerrain-Unitree-Go2-v0",
+    env_cfg="UnitreeGo2RoughEGALV12BaselineEnvCfg",
+    runner_cfg="UnitreeGo2RoughPPOV12MSPPORunnerCfg",
+    terrain="rough",
+)
+
+_register(
+    task_id="MSPPO-V2-V12-MixedTerrain-Unitree-Go2-v0",
+    env_cfg="UnitreeGo2RoughEGALV12BaselineEnvCfg",
+    runner_cfg="UnitreeGo2RoughPPOV12MSPPOV2RunnerCfg",
+    terrain="rough",
+)
+
+_register(
+    task_id="EGAL-V12-SidePooled-MSCritic-MixedTerrain-Unitree-Go2-v0",
+    env_cfg="UnitreeGo2RoughEGALV12BaselineEnvCfg",
+    runner_cfg="UnitreeGo2RoughPPOV12EGALSidePooledMSCriticRunnerCfg",
+    terrain="rough",
+)
+
+_register(
+    task_id="EGAL-V12-SidePooled-OrbitEnc-MSCritic-MixedTerrain-Unitree-Go2-v0",
+    env_cfg="UnitreeGo2RoughEGALV12BaselineEnvCfg",
+    runner_cfg="UnitreeGo2RoughPPOV12EGALSidePooledOrbitMSCriticRunnerCfg",
+    terrain="rough",
+)
+
+_register(
+    task_id="MSPPO-V3-V12-MixedTerrain-Unitree-Go2-v0",
+    env_cfg="UnitreeGo2RoughEGALV12BaselineEnvCfg",
+    runner_cfg="UnitreeGo2RoughPPOV12MSPPOV3RunnerCfg",
+    terrain="rough",
+)
+
+_register(
+    task_id="MSPPO-V4-V12-MixedTerrain-Unitree-Go2-v0",
+    env_cfg="UnitreeGo2RoughEGALV12BaselineEnvCfg",
+    runner_cfg="UnitreeGo2RoughPPOV12MSPPOV4RunnerCfg",
+    terrain="rough",
+)
+
+_register(
+    task_id="MSPPO-V5-V12-MixedTerrain-Unitree-Go2-v0",
+    env_cfg="UnitreeGo2RoughEGALV12BaselineEnvCfg",
+    runner_cfg="UnitreeGo2RoughPPOV12MSPPOV5RunnerCfg",
+    terrain="rough",
+)
+
+_register(
     task_id="EGAL-V12-NoSym-LeftFaults-MixedTerrain-Unitree-Go2-v0",
     env_cfg="UnitreeGo2RoughEGALV12BaselineEnvCfg",
     runner_cfg="UnitreeGo2RoughPPOV12EGALNoSymLeftRunnerCfg",
@@ -88,6 +137,27 @@ _register(
 _register(
     task_id="EGAL-V12-DeepFault-SidePooled-MixedTerrain-Unitree-Go2-v0",
     env_cfg="UnitreeGo2RoughEGALV12BaselineEnvCfg",
+    runner_cfg="UnitreeGo2RoughPPOV12EGALDeepFaultSidePooledRunnerCfg",
+    terrain="rough",
+)
+
+_register(
+    task_id="EGAL-V12-DeepFault-SidePooled-FrontRearEdges-MixedTerrain-Unitree-Go2-v0",
+    env_cfg="UnitreeGo2RoughEGALV12BaselineEnvCfg",
+    runner_cfg="UnitreeGo2RoughPPOV12EGALDeepFaultSidePooledFrontRearEdgeRunnerCfg",
+    terrain="rough",
+)
+
+_register(
+    task_id="EGAL-V12-DeepFault-SidePooled-Upright-MixedTerrain-Unitree-Go2-v0",
+    env_cfg="UnitreeGo2RoughEGALV12UprightEnvCfg",
+    runner_cfg="UnitreeGo2RoughPPOV12EGALDeepFaultSidePooledRunnerCfg",
+    terrain="rough",
+)
+
+_register(
+    task_id="EGAL-V12-DeepFault-SidePooled-UprightFineTrack-MixedTerrain-Unitree-Go2-v0",
+    env_cfg="UnitreeGo2RoughEGALV12UprightFineTrackEnvCfg",
     runner_cfg="UnitreeGo2RoughPPOV12EGALDeepFaultSidePooledRunnerCfg",
     terrain="rough",
 )

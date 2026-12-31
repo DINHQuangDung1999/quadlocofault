@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import csv
 from pathlib import Path
 
@@ -17,6 +18,7 @@ OUTPUT = ROOT.parent / "presentation" / "figs" / "ablations"
 MODELS = (
     ("FT-Net", "v12_ftnet_baseline_all_joint_terrain_strata_seeds0to4", "#929292"),
     ("DreamFLEX", "v12_dreamflex_baseline_all_joint_terrain_strata_seeds0to4", "#666666"),
+    ("MS-PPO", "v12_msppo_v4_all_joint_terrain_strata_seeds0to4", "#009E73"),
     ("EGAL (ours)", "v12_egal_deep_fault_side_pooled_all_joint_terrain_strata_seeds0to4", "#0072B2"),
     ("EGAL-FullPool", "v12_egal_deep_fault_gcn3_mlp64_all_joint_terrain_strata_seeds0to4", "#56B4E9"),
     ("EGAL-NoFault", "v12_egal_no_fault_six_gcn_fresh_all_joint_terrain_strata_seeds0to4", "#CC79A7"),
@@ -28,6 +30,9 @@ ALPHAS = ((0.0, "Complete failure  ($\\alpha=0.0$)"),
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output-dir", type=Path, default=OUTPUT)
+    output = parser.parse_args().output_dir
     rows = []
     for label, directory, _ in MODELS:
         source = ROOT / "logs" / "evaluation" / directory / "rough_locomotion_lifetime.csv"
@@ -45,8 +50,8 @@ def main() -> None:
             rows.append({"model": label, "alpha": alpha, "successes": successes,
                          "trials": trials, "success_rate_percent": 100 * successes / trials})
 
-    OUTPUT.mkdir(parents=True, exist_ok=True)
-    csv_path = OUTPUT / "v12_egal_ablation_average_success.csv"
+    output.mkdir(parents=True, exist_ok=True)
+    csv_path = output / "v12_egal_ablation_average_success.csv"
     with csv_path.open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
         writer.writeheader()
@@ -58,7 +63,7 @@ def main() -> None:
                          "axes.labelsize": 12, "xtick.labelsize": 12,
                          "ytick.labelsize": 12, "mathtext.fontset": "stix",
                          "pdf.fonttype": 42, "ps.fonttype": 42})
-    fig, axes = plt.subplots(1, 2, figsize=(8, 3), sharex=True, sharey=True,
+    fig, axes = plt.subplots(1, 2, figsize=(8, 3.3), sharex=True, sharey=True,
                              layout="constrained")
     y = np.arange(len(MODELS))
     for ax, (alpha, title) in zip(axes, ALPHAS):
@@ -79,7 +84,7 @@ def main() -> None:
         ax.spines[["top", "right", "left"]].set_visible(False)
         ax.tick_params(axis="y", length=0)
     for extension, options in (("pdf", {}), ("png", {"dpi": 300})):
-        path = OUTPUT / f"v12_egal_ablation_average_success.{extension}"
+        path = output / f"v12_egal_ablation_average_success.{extension}"
         fig.savefig(path, bbox_inches="tight", **options)
         print(path)
     print(csv_path)

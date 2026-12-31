@@ -21,10 +21,11 @@ from rsl_rl.utils import resolve_callable, resolve_obs_groups, resolve_optimizer
 from storage import RolloutStorage
 
 from rsl_rl.algorithms import PPO 
-from models import FTNetActor, DreamFLEXActor, EquivGCNActor, StagedFaultGraphActor, StagedFaultGraphPooledActor, StagedFaultGraphSidePooledActor, StagedFaultGraphNoFaultActor, NoFaultSixGCNActor, StagedFaultGraphTCNActor, StagedFaultGraphPreGraphTCNActor, StagedFaultGraphPairedFaultActor, EGALTinyTCNActor, EGALFlattenedTCNActor, EGALFlattenedTCNMLPFaultActor, EGALDeepFaultActor, EGALDeepFaultIndependentJointActor, EGALDeepFaultSidePooledActor, EGALFaultLatent16Actor, EGALDeepFaultLatent16Actor
+from models import FTNetActor, DreamFLEXActor, EquivGCNActor, StagedFaultGraphActor, StagedFaultGraphPooledActor, StagedFaultGraphSidePooledActor, StagedFaultGraphNoFaultActor, NoFaultSixGCNActor, StagedFaultGraphTCNActor, StagedFaultGraphPreGraphTCNActor, StagedFaultGraphPairedFaultActor, EGALTinyTCNActor, EGALFlattenedTCNActor, EGALFlattenedTCNMLPFaultActor, EGALDeepFaultActor, EGALDeepFaultIndependentJointActor, EGALDeepFaultSidePooledActor, EGALDeepFaultSidePooledOrbitActor, EGALDeepFaultSidePooledFrontRearEdgeActor, EGALFaultLatent16Actor, EGALDeepFaultLatent16Actor
 from models import EGALDeepFaultNoSymmetryActor
 from models import EGALJointFaultStrengthActor, EGALDeepFaultFlatGCNActor
 from models.equiv_gcn_actor import GCNTemporalEncoder
+from models.msppo_actor import MSPPOActor, MSPPOInvariantCritic, MSPPOV2Actor, MSPPOV2Critic, MSPPOV4Actor, MSPPOV5Actor
 
 def get_grad_norm(parameters, norm_type=2):
     parameters = [p for p in parameters if p.grad is not None]
@@ -1277,6 +1278,7 @@ class PPOGCN(PPO):
         # Resolve class callables
         # breakpoint()
         alg_classes = {
+            "PPOGo2MS": PPOGo2MS,
             "PPOFTNet": PPOFTNet,
             "PPODreamFLEX": PPODreamFLEX,
             "PPOPINN": PPOPINN,
@@ -1286,6 +1288,12 @@ class PPOGCN(PPO):
             "PPOEquivGCNJointFaultStrength": PPOEquivGCNJointFaultStrength,
         }
         network_classes = {
+            "MSPPOActor": MSPPOActor,
+            "MSPPOInvariantCritic": MSPPOInvariantCritic,
+            "MSPPOV2Actor": MSPPOV2Actor,
+            "MSPPOV2Critic": MSPPOV2Critic,
+            "MSPPOV4Actor": MSPPOV4Actor,
+            "MSPPOV5Actor": MSPPOV5Actor,
             "FTNetActor": FTNetActor,
             "DreamFLEXActor": DreamFLEXActor,
             "EquivGCNActor": EquivGCNActor,
@@ -1304,6 +1312,8 @@ class PPOGCN(PPO):
             "EGALDeepFaultActor": EGALDeepFaultActor,
             "EGALDeepFaultIndependentJointActor": EGALDeepFaultIndependentJointActor,
             "EGALDeepFaultSidePooledActor": EGALDeepFaultSidePooledActor,
+            "EGALDeepFaultSidePooledOrbitActor": EGALDeepFaultSidePooledOrbitActor,
+            "EGALDeepFaultSidePooledFrontRearEdgeActor": EGALDeepFaultSidePooledFrontRearEdgeActor,
             "EGALJointFaultStrengthActor": EGALJointFaultStrengthActor,
             "EGALDeepFaultFlatGCNActor": EGALDeepFaultFlatGCNActor,
             "EGALFaultLatent16Actor": EGALFaultLatent16Actor,
@@ -1819,6 +1829,19 @@ class PPOEquivGCNMotorDeficit(PPOEquivGCN):
                 self._deficit_stats[offset] += error[selected].sum().double()
                 self._deficit_stats[offset + 1] += selected.sum().double()
         return regression_loss, regression_loss
+
+
+class PPOGo2MS(PPOGCN):
+    """PPO with the graph actor and no supervised fault auxiliary objective."""
+
+    def __init__(self, actor, critic, storage, *args, **kwargs):
+        kwargs.pop("fault_focal_gamma", None)
+        kwargs.pop("fault_focal_alpha", None)
+        super().__init__(actor, critic, storage, *args, **kwargs)
+
+    def _compute_fault_auxiliary_loss(self, extras, fault_target, motor_strength_target=None):
+        zero = fault_target.new_zeros((), dtype=torch.float)
+        return zero, zero
 
 
 class PPOEquivGCNJointFaultStrength(PPOEquivGCN):
